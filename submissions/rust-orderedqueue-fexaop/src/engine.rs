@@ -1,0 +1,2747 @@
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hash};
+use std::sync::Arc;
+use std::thread;
+
+use crossbeam_channel::{bounded, Receiver, Sender};
+
+use crate::auth::{self, BcryptInput, TokenSigner};
+use crate::codec::{self, SmallStr};
+use crate::queries;
+use crate::reactor::{self, OutgoingReply, ReplyAddr, ReplyBody};
+use crate::wire::{
+    self, ArrayEncoder, BindParam, Cell, DbEndpoint, PgConn, PgError, PgResult, PipelineBuf, OID_INT8, OID_TEXT,
+};
+
+pub enum ReadOp {
+    Tags,
+    CurrentUser { id: i64, token: String },
+    Login { email: SmallStr, password: Vec<u8> },
+    Profile { username: SmallStr },
+    ArticleBySlug { slug: SmallStr },
+    ArticleById { id: i64 },
+    Comments { slug: SmallStr },
+    Global { lim: i64, off: i64 },
+    ByTag { tag: SmallStr, lim: i64, off: i64 },
+    ByAuthor { username: SmallStr, lim: i64, off: i64 },
+    ByFavorited { username: SmallStr, lim: i64, off: i64 },
+    Feed { lim: i64, off: i64 },
+}
+
+pub struct ReadTask {
+    pub op: ReadOp,
+    pub viewer: i64,
+    pub addr: ReplyAddr,
+}
+
+pub enum WriteOp {
+    Register {
+        username: SmallStr,
+        email: SmallStr,
+        hash: String,
+    },
+    UpdateUser {
+        token: String,
+        email: Option<SmallStr>,
+        username: Option<SmallStr>,
+        hash: Option<String>,
+        bio: Option<String>,
+        image: Option<String>,
+    },
+    Follow {
+        username: SmallStr,
+        on: bool,
+    },
+    Favorite {
+        slug: SmallStr,
+        on: bool,
+    },
+    CreateArticle {
+        title: String,
+        description: String,
+        body: String,
+        tags: Vec<String>,
+    },
+    UpdateArticle {
+        slug: SmallStr,
+        title: Option<String>,
+        description: Option<String>,
+        body: Option<String>,
+    },
+    DeleteArticle {
+        slug: SmallStr,
+    },
+    CreateComment {
+        slug: SmallStr,
+        body: String,
+    },
+    DeleteComment {
+        slug: SmallStr,
+        id: i64,
+    },
+}
+
+pub struct WriteTask {
+    pub op: WriteOp,
+    pub viewer: i64,
+    pub addr: ReplyAddr,
+}
+
+pub enum Job {
+    Read(ReadTask),
+    Write(WriteTask),
+    Hash { password: Vec<u8>, write: WriteTask },
+}
+
+pub struct RuntimeConfig {
+    pub db: DbEndpoint,
+    pub signer: &'static TokenSigner,
+}
+
+/// Each lane has its own backlog: a saturated lane does not fill the others.
+pub struct RequestQueues {
+    fast: Sender<ReadTask>,
+    feed: Sender<ReadTask>,
+    comments: Sender<ReadTask>,
+    writes: Arc<[Sender<WriteTask>]>,
+    bcrypt: Sender<BcryptTask>,
+}
+
+impl RequestQueues {
+    /// Submit without waiting. False means the destination is full or closed.
+    pub fn enqueue(&self, job: Job) -> bool {
+        match job {
+            Job::Read(task) => {
+                let tx = match &task.op {
+                    ReadOp::Global { .. }
+                    | ReadOp::ByTag { .. }
+                    | ReadOp::ByAuthor { .. }
+                    | ReadOp::ByFavorited { .. }
+                    | ReadOp::Feed { .. } => &self.feed,
+                    ReadOp::Comments { .. } => &self.comments,
+                    ReadOp::Tags
+                    | ReadOp::CurrentUser { .. }
+                    | ReadOp::Login { .. }
+                    | ReadOp::Profile { .. }
+                    | ReadOp::ArticleBySlug { .. }
+                    | ReadOp::ArticleById { .. } => &self.fast,
+                };
+                tx.try_send(task).is_ok()
+            }
+            Job::Write(task) => enqueue_write(&self.writes, task),
+            Job::Hash { password, write } => self.bcrypt.try_send(BcryptTask::Hash { password, write }).is_ok(),
+        }
+    }
+}
+
+fn enqueue_write(lanes: &[Sender<WriteTask>], task: WriteTask) -> bool {
+    let hasher = codec::HwBuildHasher;
+    let key = match &task.op {
+        WriteOp::Favorite { slug, .. }
+        | WriteOp::UpdateArticle { slug, .. }
+        | WriteOp::DeleteArticle { slug }
+        | WriteOp::CreateComment { slug, .. }
+        | WriteOp::DeleteComment { slug, .. } => hasher.hash_one(slug.as_str()),
+        WriteOp::Follow { username, .. } => hasher.hash_one(username.as_str()),
+        WriteOp::CreateArticle { .. } => hasher.hash_one(task.viewer),
+        // Keep account changes in one lane: usernames and emails are unique
+        // across users, including registrations without a user ID yet.
+        WriteOp::Register { .. } | WriteOp::UpdateUser { .. } => 0,
+    };
+    lanes[(key % lanes.len() as u64) as usize].try_send(task).is_ok()
+}
+
+enum BcryptTask {
+    Verify(LoginTask),
+    Hash { password: Vec<u8>, write: WriteTask },
+}
+
+pub fn start_workers(cfg: &'static RuntimeConfig, cores: usize) -> RequestQueues {
+    let (fast, fast_rx) = bounded(256);
+    let (feed, feed_rx) = bounded(128);
+    let (comments, comments_rx) = bounded(128);
+    let write_lanes = cores.div_ceil(2).clamp(1, 4);
+    let (bcrypt, bcrypt_rx) = bounded(32);
+
+    // At least one reader per lane. At 4 and 8 cores, spend 2/1/1 and
+    // 4/2/2 sessions on fast/list/comments respectively. Keep the ceiling
+    // modest: each active session can run a CPU-heavy query in Postgres.
+    let read_workers = cores.clamp(3, 8);
+    let fast_workers = read_workers / 2;
+    let feed_workers = (read_workers - fast_workers).div_ceil(2);
+    let comment_workers = read_workers - fast_workers - feed_workers;
+    spawn_readers(cfg, "db-fast", fast_workers, &fast_rx, 64, Some(&bcrypt));
+    spawn_readers(cfg, "db-feed", feed_workers, &feed_rx, 16, None);
+    spawn_readers(cfg, "db-comments", comment_workers, &comments_rx, 16, None);
+
+    let writes: Arc<[Sender<WriteTask>]> = (0..write_lanes)
+        .map(|i| {
+            let (tx, rx) = bounded(128);
+            thread::Builder::new()
+                .name(format!("db-write-{i}"))
+                .spawn(move || run_writer(cfg, rx))
+                .expect("failed to start database writer");
+            tx
+        })
+        .collect();
+
+    // Unlike the DB workers, busy bcrypt workers consume CPU locally.
+    for i in 0..(cores / 4).clamp(1, 2) {
+        let rx = bcrypt_rx.clone();
+        let write_tx = writes.clone();
+        thread::Builder::new()
+            .name(format!("bcrypt-{i}"))
+            .spawn(move || run_bcrypt(cfg.signer, rx, write_tx))
+            .expect("failed to start bcrypt worker");
+    }
+
+    RequestQueues { fast, feed, comments, writes, bcrypt }
+}
+
+fn spawn_readers(
+    cfg: &'static RuntimeConfig,
+    name: &str,
+    count: usize,
+    rx: &Receiver<ReadTask>,
+    batch_limit: usize,
+    bcrypt: Option<&Sender<BcryptTask>>,
+) {
+    for i in 0..count {
+        let rx = rx.clone();
+        let bcrypt = bcrypt.cloned();
+        thread::Builder::new()
+            .name(format!("{name}-{i}"))
+            .spawn(move || {
+                let mut reader = ReadWorker::new(bcrypt);
+                let mut conn = None;
+                let mut reads = Vec::with_capacity(batch_limit);
+                let mut err_addrs = Vec::with_capacity(batch_limit);
+
+                while let Ok(first) = rx.recv() {
+                    reads.push(first);
+                    reads.extend(rx.try_iter().take(batch_limit - 1));
+                    reader.process_batch(&mut conn, &cfg.db, &mut reads, &mut err_addrs);
+                }
+            })
+            .expect("failed to start database reader");
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteBatchKey<'a> {
+    Article(&'a str),
+    Follow(&'a str),
+    Create,
+}
+
+fn write_batch_key(op: &WriteOp) -> Option<WriteBatchKey<'_>> {
+    match op {
+        WriteOp::Favorite { slug, .. }
+        | WriteOp::CreateComment { slug, .. }
+        | WriteOp::DeleteComment { slug, .. } => Some(WriteBatchKey::Article(slug.as_str())),
+        WriteOp::Follow { username, .. } => Some(WriteBatchKey::Follow(username.as_str())),
+        WriteOp::CreateArticle { .. } => Some(WriteBatchKey::Create),
+        // Account uniqueness and article rename/delete can affect other keys.
+        _ => None,
+    }
+}
+
+fn can_batch_write(tasks: &[WriteTask], next: &WriteTask) -> bool {
+    match (write_batch_key(&tasks[0].op), write_batch_key(&next.op)) {
+        (Some(WriteBatchKey::Create), Some(WriteBatchKey::Create)) => true,
+        (Some(WriteBatchKey::Article(_)), Some(key @ WriteBatchKey::Article(_)))
+        | (Some(WriteBatchKey::Follow(_)), Some(key @ WriteBatchKey::Follow(_))) => {
+            !tasks.iter().any(|task| write_batch_key(&task.op) == Some(key))
+        }
+        _ => false,
+    }
+}
+
+fn run_writer(cfg: &'static RuntimeConfig, rx: Receiver<WriteTask>) {
+    const MAX_BATCH: usize = 16;
+    let mut writer = WriteWorker::new(cfg);
+    let mut readback = None;
+    let mut reads = Vec::with_capacity(MAX_BATCH);
+    let mut err_addrs = Vec::with_capacity(MAX_BATCH);
+    let mut tasks = Vec::with_capacity(MAX_BATCH);
+    let mut outcomes = Vec::with_capacity(MAX_BATCH);
+    let mut replies = Vec::with_capacity(MAX_BATCH);
+    let mut pending = None;
+
+    while let Some(first) = pending.take().or_else(|| rx.recv().ok()) {
+        if !reactor::is_addr_alive(first.addr) {
+            continue;
+        }
+        tasks.push(first);
+        while tasks.len() < MAX_BATCH && write_batch_key(&tasks[0].op).is_some() {
+            let Ok(next) = rx.try_recv() else { break };
+            if !reactor::is_addr_alive(next.addr) {
+                continue;
+            }
+            if !can_batch_write(&tasks, &next) {
+                pending = Some(next);
+                break;
+            }
+            tasks.push(next);
+        }
+
+        writer.commit_batch(&mut tasks, &mut outcomes);
+        for outcome in outcomes.drain(..) {
+            match outcome {
+                WriteOutcome::Reply(reply) => replies.push(reply),
+                WriteOutcome::Readback(task) => reads.push(task),
+            }
+        }
+        reactor::complete_batch(&mut replies);
+        if !reads.is_empty() {
+            readback.get_or_insert_with(|| ReadWorker::new(None)).process_batch(
+                &mut writer.conn,
+                &cfg.db,
+                &mut reads,
+                &mut err_addrs,
+            );
+        }
+    }
+}
+
+fn run_bcrypt(signer: &TokenSigner, rx: Receiver<BcryptTask>, writes: Arc<[Sender<WriteTask>]>) {
+    while let Ok(task) = rx.recv() {
+        match task {
+            BcryptTask::Verify(login) => {
+                if reactor::is_addr_alive(login.addr) {
+                    reactor::complete_reply(login_reply(signer, login));
+                }
+            }
+            BcryptTask::Hash { password, mut write } => {
+                let addr = write.addr;
+                if !reactor::is_addr_alive(addr) {
+                    continue;
+                }
+                let Some(hash) = hash_password(&password) else {
+                    eprintln!("password hash error: getrandom failed");
+                    reactor::complete_reply(reactor::error_reply(addr, 500, "internal server error"));
+                    continue;
+                };
+                match &mut write.op {
+                    WriteOp::Register { hash: dst, .. } => *dst = hash,
+                    WriteOp::UpdateUser { hash: dst, .. } => *dst = Some(hash),
+                    _ => {}
+                }
+                // Hash-dependent writes enter their ordered lane when ready.
+                if reactor::is_addr_alive(addr) && !enqueue_write(&writes, write) {
+                    reactor::complete_reply(busy_reply(addr));
+                }
+            }
+        }
+    }
+}
+
+fn busy_reply(addr: ReplyAddr) -> OutgoingReply {
+    reactor::error_reply(addr, 503, "server busy")
+}
+
+type FastMap<K, V> = HashMap<K, V, codec::HwBuildHasher>;
+
+struct KeySet<K: Hash + Eq + Clone> {
+    index: FastMap<K, u32>,
+    items: Vec<K>,
+    counts: Vec<u32>,
+}
+
+impl<K: Hash + Eq + Clone> KeySet<K> {
+    fn new() -> Self {
+        KeySet {
+            index: FastMap::default(),
+            items: Vec::new(),
+            counts: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.index.clear();
+        self.items.clear();
+        self.counts.clear();
+    }
+
+    #[inline]
+    fn intern(&mut self, key: K) -> u32 {
+        if let Some(&idx) = self.index.get(&key) {
+            self.counts[idx as usize] += 1;
+            return idx;
+        }
+        let idx = self.items.len() as u32;
+        self.index.insert(key.clone(), idx);
+        self.items.push(key);
+        self.counts.push(1);
+        idx
+    }
+
+    #[inline]
+    fn count(&self, idx: u32) -> u32 {
+        self.counts.get(idx as usize).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+
+impl KeySet<SmallStr> {
+    #[inline]
+    fn intern_small(&mut self, key: &SmallStr) -> u32 {
+        if let Some(&idx) = self.index.get(key.as_bytes()) {
+            self.counts[idx as usize] += 1;
+            return idx;
+        }
+        let idx = self.items.len() as u32;
+        let owned = key.clone();
+        self.index.insert(owned.clone(), idx);
+        self.items.push(owned);
+        self.counts.push(1);
+        idx
+    }
+}
+
+fn map_rows_by_i64_into(
+    pipe: &PipelineBuf,
+    res_idx: Option<usize>,
+    keys: &KeySet<i64>,
+    col: usize,
+    out: &mut Vec<Option<wire::RowSpan>>,
+) {
+    out.clear();
+    out.resize(keys.len(), None);
+    if let Some(idx) = res_idx {
+        for &span in pipe.result_rows(idx) {
+            let r = pipe.row(span);
+            if let Some(&ord) = keys.index.get(&pipe.i64(r[col])) {
+                out[ord as usize] = Some(span);
+            }
+        }
+    }
+}
+
+fn map_rows_by_str_into(
+    pipe: &PipelineBuf,
+    res_idx: Option<usize>,
+    keys: &KeySet<SmallStr>,
+    col: usize,
+    out: &mut Vec<Option<wire::RowSpan>>,
+) {
+    out.clear();
+    out.resize(keys.len(), None);
+    if let Some(idx) = res_idx {
+        for &span in pipe.result_rows(idx) {
+            let r = pipe.row(span);
+            if let Some(raw) = pipe.bytes(r[col]) {
+                if let Some(&ord) = keys.index.get(raw) {
+                    out[ord as usize] = Some(span);
+                }
+            }
+        }
+    }
+}
+
+struct LoginTask {
+    addr: ReplyAddr,
+    password: Vec<u8>,
+    hash: auth::ParsedBcrypt,
+    user_id: i64,
+    // Own the small user row projection, not the DB batch buffers.
+    fields: Vec<u8>,
+    username_len: usize,
+    email_len: usize,
+    bio_len: Option<usize>,
+    has_image: bool,
+}
+
+fn enqueue_login(
+    bcrypt: &Sender<BcryptTask>,
+    pipe: &PipelineBuf,
+    row: &[Cell],
+    password: &mut Vec<u8>,
+    addr: ReplyAddr,
+) -> Result<(), OutgoingReply> {
+    let Some(hash) = pipe.bytes(row[5]).and_then(auth::parse_bcrypt) else {
+        return Err(reactor::error_reply(addr, 401, "invalid credentials"));
+    };
+    let username = pipe.bytes(row[1]).unwrap_or(b"");
+    let email = pipe.bytes(row[2]).unwrap_or(b"");
+    let bio = pipe.bytes(row[3]);
+    let image = pipe.bytes(row[4]);
+    let bio_len = bio.map(<[u8]>::len);
+    let mut fields = Vec::with_capacity(
+        username.len() + email.len() + bio_len.unwrap_or(0) + image.map_or(0, <[u8]>::len),
+    );
+    for field in [Some(username), Some(email), bio, image].into_iter().flatten() {
+        fields.extend_from_slice(field);
+    }
+    let task = LoginTask {
+        addr,
+        password: std::mem::take(password),
+        hash,
+        user_id: pipe.i64(row[0]),
+        fields,
+        username_len: username.len(),
+        email_len: email.len(),
+        bio_len,
+        has_image: image.is_some(),
+    };
+    bcrypt.try_send(BcryptTask::Verify(task)).map_err(|_| busy_reply(addr))
+}
+
+fn login_reply(signer: &TokenSigner, task: LoginTask) -> OutgoingReply {
+    let addr = task.addr;
+    let [digest] = auth::bcrypt_lanes::<1>(
+        &[BcryptInput { password: &task.password, salt: task.hash.salt }],
+        task.hash.cost,
+    );
+    if !auth::ct_digest_eq(&digest, &task.hash.digest) {
+        return reactor::error_reply(addr, 401, "invalid credentials");
+    }
+
+    let token = signer.issue(task.user_id);
+    let (username, rest) = task.fields.split_at(task.username_len);
+    let (email, rest) = rest.split_at(task.email_len);
+    let (bio, image) = rest.split_at(task.bio_len.unwrap_or(0));
+    let mut body = Vec::with_capacity(512);
+    write_user_envelope(
+        &mut body,
+        email,
+        token.as_bytes(),
+        username,
+        task.bio_len.map(|_| bio),
+        task.has_image.then_some(image),
+    );
+    OutgoingReply {
+        addr,
+        status: 200,
+        body: ReplyBody::Owned(body),
+    }
+}
+
+fn hash_password(password: &[u8]) -> Option<String> {
+    const COST: u32 = 10;
+    let mut salt = [0u8; 16];
+    if !codec::fill_random(&mut salt) {
+        return None;
+    }
+    let [digest] = auth::bcrypt_lanes::<1>(&[BcryptInput { password, salt }], COST);
+    Some(auth::format_bcrypt(COST, &salt, &digest))
+}
+
+pub fn write_user_envelope(
+    dst: &mut Vec<u8>,
+    email: &[u8],
+    token: &[u8],
+    username: &[u8],
+    bio: Option<&[u8]>,
+    image: Option<&[u8]>,
+) {
+    dst.extend_from_slice(b"{\"user\":{\"email\":");
+    codec::write_str(dst, email);
+    dst.extend_from_slice(b",\"token\":");
+    codec::write_str(dst, token);
+    dst.extend_from_slice(b",\"username\":");
+    codec::write_str(dst, username);
+    dst.extend_from_slice(b",\"bio\":");
+    codec::write_nullable_str(dst, bio);
+    dst.extend_from_slice(b",\"image\":");
+    codec::write_nullable_str(dst, image);
+    dst.extend_from_slice(b"}}");
+}
+
+pub fn write_profile_json(
+    dst: &mut Vec<u8>,
+    username: &[u8],
+    bio: Option<&[u8]>,
+    image: Option<&[u8]>,
+    following: bool,
+) {
+    dst.extend_from_slice(b"{\"username\":");
+    codec::write_str(dst, username);
+    dst.extend_from_slice(b",\"bio\":");
+    codec::write_nullable_str(dst, bio);
+    dst.extend_from_slice(b",\"image\":");
+    codec::write_nullable_str(dst, image);
+    dst.extend_from_slice(b",\"following\":");
+    codec::write_bool(dst, following);
+    dst.push(b'}');
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_full_article_envelope(
+    dst: &mut Vec<u8>,
+    slug: &[u8],
+    title: &[u8],
+    description: &[u8],
+    body: &[u8],
+    sorted_tags: &[&[u8]],
+    created_at: i64,
+    updated_at: i64,
+    favorited: bool,
+    favorites_count: i64,
+    author_username: &[u8],
+    author_bio: Option<&[u8]>,
+    author_image: Option<&[u8]>,
+    following: bool,
+) {
+    dst.extend_from_slice(b"{\"article\":{\"slug\":");
+    codec::write_str(dst, slug);
+    dst.extend_from_slice(b",\"title\":");
+    codec::write_str(dst, title);
+    dst.extend_from_slice(b",\"description\":");
+    codec::write_str(dst, description);
+    dst.extend_from_slice(b",\"body\":");
+    codec::write_str(dst, body);
+    dst.extend_from_slice(b",\"tagList\":[");
+    for (idx, &t) in sorted_tags.iter().enumerate() {
+        if idx > 0 {
+            dst.push(b',');
+        }
+        codec::write_str(dst, t);
+    }
+    dst.extend_from_slice(b"],\"createdAt\":");
+    codec::write_timestamp(dst, created_at);
+    dst.extend_from_slice(b",\"updatedAt\":");
+    codec::write_timestamp(dst, updated_at);
+    dst.extend_from_slice(b",\"favorited\":");
+    codec::write_bool(dst, favorited);
+    dst.extend_from_slice(b",\"favoritesCount\":");
+    codec::write_i64(dst, favorites_count);
+    dst.extend_from_slice(b",\"author\":");
+    write_profile_json(dst, author_username, author_bio, author_image, following);
+    dst.extend_from_slice(b"}}");
+}
+
+#[derive(Clone, Copy)]
+enum PlanSlot {
+    Tags,
+    User(u32),
+    Login(u32),
+    Profile(u32),
+    BySlug(u32),
+    ById(u32),
+    Comments(u32),
+    Global(u32),
+    Filtered(usize, u32, u32),
+    Feed(u32, u32),
+}
+
+struct ReadRenderScratch {
+    slug_rows: Vec<Option<ArticleRef>>,
+    aid_rows: Vec<Option<ArticleRef>>,
+    prof_rows: Vec<Option<wire::RowSpan>>,
+    uid_rows: Vec<Option<wire::RowSpan>>,
+    uemail_rows: Vec<Option<wire::RowSpan>>,
+    grp_cmts: Vec<Vec<usize>>,
+    cmt_author_spans: Vec<Option<wire::RowSpan>>,
+    cmt_sort_buf: Vec<(i64, i64, wire::RowSpan, wire::RowSpan)>,
+    cmt_slices: Vec<CachedCommentSlice>,
+    cmt_spans: Vec<Option<(u32, u32)>>,
+    rendered_profiles: Vec<Option<Arc<[u8]>>>,
+    rendered_cmts: Vec<Option<ReplyBody>>,
+    rendered_slugs: Vec<Option<ReplyBody>>,
+    rendered_global: Vec<Option<ReplyBody>>,
+    rendered_filters: [Vec<Option<ReplyBody>>; 3],
+    global_counts: Vec<i64>,
+    global_pages: Vec<ArticlePage>,
+    global_win_buf: ArticlePage,
+    filter_counts: [Vec<i64>; 3],
+    filter_pages: [Vec<ArticlePage>; 3],
+    feed_counts: Vec<i64>,
+    feed_pages: Vec<ArticlePage>,
+    raw_pages: Vec<Vec<(i64, i64, wire::RowSpan)>>,
+    early_replies: Vec<OutgoingReply>,
+    replies: Vec<OutgoingReply>,
+}
+
+impl ReadRenderScratch {
+    fn new() -> Self {
+        ReadRenderScratch {
+            slug_rows: Vec::with_capacity(64),
+            aid_rows: Vec::with_capacity(64),
+            prof_rows: Vec::with_capacity(64),
+            uid_rows: Vec::with_capacity(32),
+            uemail_rows: Vec::with_capacity(32),
+            grp_cmts: Vec::with_capacity(64),
+            cmt_author_spans: Vec::with_capacity(128),
+            cmt_sort_buf: Vec::with_capacity(128),
+            cmt_slices: Vec::with_capacity(256),
+            cmt_spans: Vec::with_capacity(64),
+            rendered_profiles: Vec::with_capacity(64),
+            rendered_cmts: Vec::with_capacity(64),
+            rendered_slugs: Vec::with_capacity(64),
+            rendered_global: Vec::with_capacity(16),
+            rendered_filters: [Vec::with_capacity(32), Vec::with_capacity(32), Vec::with_capacity(32)],
+            global_counts: Vec::with_capacity(4),
+            global_pages: Vec::with_capacity(16),
+            global_win_buf: Vec::with_capacity(200),
+            filter_counts: [Vec::with_capacity(32), Vec::with_capacity(32), Vec::with_capacity(32)],
+            filter_pages: [Vec::with_capacity(32), Vec::with_capacity(32), Vec::with_capacity(32)],
+            feed_counts: Vec::with_capacity(64),
+            feed_pages: Vec::with_capacity(64),
+            raw_pages: Vec::with_capacity(64),
+            early_replies: Vec::with_capacity(128),
+            replies: Vec::with_capacity(512),
+        }
+    }
+}
+
+struct FilterDedup {
+    counts: KeySet<SmallStr>,
+    pages: KeySet<(u32, i64, i64)>,
+}
+
+impl FilterDedup {
+    fn new() -> Self {
+        FilterDedup {
+            counts: KeySet::new(),
+            pages: KeySet::new(),
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.counts.clear();
+        self.pages.clear();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ArticleRef {
+    aid: i64,
+    author: i64,
+    art_ord: u32,
+    row: wire::RowSpan,
+}
+
+type ArticlePage = Vec<ArticleRef>;
+
+#[inline(always)]
+fn pack_pair(viewer: i64, target: i64) -> u64 {
+    ((viewer as u64) << 32) | (target as u32 as u64)
+}
+
+fn build_flag_runs(
+    pairs: &mut Vec<u64>,
+    viewers: &mut Vec<i64>,
+    targets: &mut Vec<i64>,
+    starts: &mut Vec<i32>,
+    ends: &mut Vec<i32>,
+) {
+    if pairs.is_empty() {
+        viewers.clear();
+        targets.clear();
+        starts.clear();
+        ends.clear();
+        return;
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    viewers.clear();
+    targets.clear();
+    starts.clear();
+    ends.clear();
+    targets.reserve(pairs.len());
+    let mut cur_v = (pairs[0] >> 32) as i32 as i64;
+    let mut run_start = 1i32;
+    for (idx, &p) in pairs.iter().enumerate() {
+        let v = (p >> 32) as i32 as i64;
+        let t = (p as u32) as i32 as i64;
+        if v != cur_v {
+            viewers.push(cur_v);
+            starts.push(run_start);
+            ends.push(idx as i32);
+            cur_v = v;
+            run_start = idx as i32 + 1;
+        }
+        targets.push(t);
+    }
+    viewers.push(cur_v);
+    starts.push(run_start);
+    ends.push(pairs.len() as i32);
+}
+
+#[derive(Clone, Copy, Default)]
+enum MetaSource {
+    #[default]
+    None,
+    PhaseA(wire::RowSpan),
+    PhaseB(wire::RowSpan),
+}
+
+#[derive(Clone, Copy, Default)]
+struct CachedArticleSlices {
+    ready: bool,
+    head_start: u32,
+    head_end: u32,
+    mid_end: u32,
+    tail_end: u32,
+}
+
+#[derive(Clone, Copy)]
+struct CachedCommentSlice {
+    author_id: i64,
+    start: u32,
+    end: u32,
+}
+
+struct ReadWorker {
+    bcrypt: Option<Sender<BcryptTask>>,
+    pa: PipelineBuf,
+    pb: PipelineBuf,
+    arena: Vec<u8>,
+    batch_tags: Vec<wire::Cell>,
+    k_uid: KeySet<i64>,
+    k_uemail: KeySet<SmallStr>,
+    k_prof: KeySet<(i64, SmallStr)>,
+    k_slug: KeySet<SmallStr>,
+    k_aid: KeySet<i64>,
+    k_cmts: KeySet<SmallStr>,
+    k_cmt_viewers: KeySet<(i64, i64)>,
+    k_cmt_authors: KeySet<i64>,
+    k_global: KeySet<(i64, i64)>,
+    k_filters: [FilterDedup; 3],
+    k_feed_cnt: KeySet<i64>,
+    k_feed_page: KeySet<(u32, i64, i64)>,
+    plan: Vec<PlanSlot>,
+    distinct_arts: KeySet<i64>,
+    distinct_authors: KeySet<i64>,
+    sorted_arts: Vec<i64>,
+    sorted_authors: Vec<i64>,
+    art_author_ords: Vec<u32>,
+    art_meta: Vec<MetaSource>,
+    meta_req_ids: Vec<i64>,
+    author_spans: Vec<Option<wire::RowSpan>>,
+    fav_pairs: Vec<u64>,
+    foll_pairs: Vec<u64>,
+    fav_viewers: Vec<i64>,
+    fav_targets: Vec<i64>,
+    fav_starts: Vec<i32>,
+    fav_ends: Vec<i32>,
+    foll_viewers: Vec<i64>,
+    foll_targets: Vec<i64>,
+    foll_starts: Vec<i32>,
+    foll_ends: Vec<i32>,
+    fav_hits: Vec<u64>,
+    foll_hits: Vec<u64>,
+    cached_arts: Vec<CachedArticleSlices>,
+    feed_depths: Vec<i64>,
+    enc_a: ArrayEncoder,
+    enc_b: ArrayEncoder,
+    enc_c: ArrayEncoder,
+    rr: ReadRenderScratch,
+}
+
+const FILTER_STMT_NAMES: [&str; 3] = ["tag", "author", "favlist"];
+
+fn prepare_catalog(conn: &mut PgConn, defs: &[queries::PreparedDef]) -> PgResult<()> {
+    let refs: Vec<_> = defs.iter().map(|d| (d.name, d.sql.as_str(), d.oids)).collect();
+    conn.prepare_batch(&refs)
+}
+
+impl ReadWorker {
+    fn new(bcrypt: Option<Sender<BcryptTask>>) -> Self {
+        let mut pa = PipelineBuf::with_capacity();
+        let mut pb = PipelineBuf::with_capacity();
+        let mut arena = Vec::with_capacity(256 * 1024);
+        unsafe {
+            let _ = reactor::sys::madvise(
+                pa.data.as_mut_ptr() as *mut reactor::sys::c_void,
+                pa.data.capacity(),
+                reactor::sys::MADV_HUGEPAGE,
+            );
+            let _ = reactor::sys::madvise(
+                pb.data.as_mut_ptr() as *mut reactor::sys::c_void,
+                pb.data.capacity(),
+                reactor::sys::MADV_HUGEPAGE,
+            );
+            let _ = reactor::sys::madvise(
+                arena.as_mut_ptr() as *mut reactor::sys::c_void,
+                arena.capacity(),
+                reactor::sys::MADV_HUGEPAGE,
+            );
+        }
+        ReadWorker {
+            bcrypt,
+            pa,
+            pb,
+            arena,
+            batch_tags: Vec::with_capacity(256),
+            k_uid: KeySet::new(),
+            k_uemail: KeySet::new(),
+            k_prof: KeySet::new(),
+            k_slug: KeySet::new(),
+            k_aid: KeySet::new(),
+            k_cmts: KeySet::new(),
+            k_cmt_viewers: KeySet::new(),
+            k_cmt_authors: KeySet::new(),
+            k_global: KeySet::new(),
+            k_filters: [FilterDedup::new(), FilterDedup::new(), FilterDedup::new()],
+            k_feed_cnt: KeySet::new(),
+            k_feed_page: KeySet::new(),
+            plan: Vec::with_capacity(256),
+            distinct_arts: KeySet::new(),
+            distinct_authors: KeySet::new(),
+            sorted_arts: Vec::with_capacity(256),
+            sorted_authors: Vec::with_capacity(128),
+            art_author_ords: Vec::with_capacity(256),
+            art_meta: Vec::with_capacity(256),
+            meta_req_ids: Vec::with_capacity(256),
+            author_spans: Vec::with_capacity(128),
+            fav_pairs: Vec::with_capacity(512),
+            foll_pairs: Vec::with_capacity(512),
+            fav_viewers: Vec::with_capacity(64),
+            fav_targets: Vec::with_capacity(512),
+            fav_starts: Vec::with_capacity(64),
+            fav_ends: Vec::with_capacity(64),
+            foll_viewers: Vec::with_capacity(64),
+            foll_targets: Vec::with_capacity(512),
+            foll_starts: Vec::with_capacity(64),
+            foll_ends: Vec::with_capacity(64),
+            fav_hits: Vec::with_capacity(128),
+            foll_hits: Vec::with_capacity(128),
+            cached_arts: Vec::with_capacity(256),
+            feed_depths: Vec::with_capacity(128),
+            enc_a: ArrayEncoder::with_capacity(OID_INT8, 256),
+            enc_b: ArrayEncoder::with_capacity(OID_INT8, 256),
+            enc_c: ArrayEncoder::with_capacity(OID_INT8, 256),
+            rr: ReadRenderScratch::new(),
+        }
+    }
+
+    fn ensure_conn<'a>(conn_slot: &'a mut Option<PgConn>, db: &DbEndpoint) -> PgResult<&'a mut PgConn> {
+        if conn_slot.is_none() {
+            let mut c = PgConn::connect(db)?;
+            prepare_catalog(&mut c, &queries::read_catalog())?;
+            *conn_slot = Some(c);
+        }
+        Ok(conn_slot.as_mut().unwrap())
+    }
+
+    fn process_batch(
+        &mut self,
+        conn: &mut Option<PgConn>,
+        db: &DbEndpoint,
+        tasks: &mut Vec<ReadTask>,
+        err_addrs: &mut Vec<ReplyAddr>,
+    ) {
+        tasks.retain(|task| reactor::is_addr_alive(task.addr));
+        if tasks.is_empty() {
+            return;
+        }
+        err_addrs.clear();
+        err_addrs.extend(tasks.iter().map(|t| t.addr));
+        if let Err(err) = Self::ensure_conn(conn, db).and_then(|conn| self.execute_batch(tasks, err_addrs, conn)) {
+            eprintln!("read batch error: {err}");
+            *conn = None;
+            tasks.clear();
+            self.rr.replies.clear();
+            self.rr.replies.extend(
+                err_addrs.drain(..).map(|addr| reactor::error_reply(addr, 500, "internal server error")),
+            );
+            reactor::complete_batch(&mut self.rr.replies);
+        }
+    }
+
+    fn execute_batch(
+        &mut self,
+        tasks: &mut Vec<ReadTask>,
+        err_addrs: &mut Vec<ReplyAddr>,
+        conn: &mut PgConn,
+    ) -> PgResult<()> {
+
+        let mut tags_count = 0u32;
+        self.batch_tags.fill(wire::Cell { offset: 0, len: -1 });
+        self.k_uid.clear();
+        self.k_uemail.clear();
+        self.k_prof.clear();
+        self.k_slug.clear();
+        self.k_aid.clear();
+        self.k_cmts.clear();
+        self.k_cmt_viewers.clear();
+        self.k_cmt_authors.clear();
+        self.k_global.clear();
+        for fd in &mut self.k_filters {
+            fd.clear();
+        }
+        self.k_feed_cnt.clear();
+        self.k_feed_page.clear();
+        self.plan.clear();
+
+        for t in tasks.iter() {
+            let slot = match &t.op {
+                ReadOp::Tags => {
+                    tags_count += 1;
+                    PlanSlot::Tags
+                }
+                ReadOp::CurrentUser { id, .. } => PlanSlot::User(self.k_uid.intern(*id)),
+                ReadOp::Login { email, .. } => PlanSlot::Login(self.k_uemail.intern_small(email)),
+                ReadOp::Profile { username } => PlanSlot::Profile(self.k_prof.intern((t.viewer, username.clone()))),
+                ReadOp::ArticleBySlug { slug } => PlanSlot::BySlug(self.k_slug.intern_small(slug)),
+                ReadOp::ArticleById { id } => PlanSlot::ById(self.k_aid.intern(*id)),
+                ReadOp::Comments { slug } => {
+                    let k = self.k_cmts.intern_small(slug);
+                    if t.viewer > 0 {
+                        self.k_cmt_viewers.intern((t.viewer, k as i64 + 1));
+                    }
+                    PlanSlot::Comments(k)
+                }
+                ReadOp::Global { lim, off } => PlanSlot::Global(self.k_global.intern((*lim, *off))),
+                ReadOp::ByTag { tag: key, lim, off }
+                | ReadOp::ByAuthor {
+                    username: key,
+                    lim,
+                    off,
+                }
+                | ReadOp::ByFavorited {
+                    username: key,
+                    lim,
+                    off,
+                } => {
+                    let kind = match &t.op {
+                        ReadOp::ByTag { .. } => 0,
+                        ReadOp::ByAuthor { .. } => 1,
+                        _ => 2,
+                    };
+                    let fd = &mut self.k_filters[kind];
+                    let c_ord = fd.counts.intern_small(key);
+                    let p_ord = fd.pages.intern((c_ord, *lim, *off));
+                    PlanSlot::Filtered(kind, c_ord, p_ord)
+                }
+                ReadOp::Feed { lim, off } => {
+                    let c_ord = self.k_feed_cnt.intern(t.viewer);
+                    let p_ord = self.k_feed_page.intern((c_ord, *lim, *off));
+                    PlanSlot::Feed(c_ord, p_ord)
+                }
+            };
+            self.plan.push(slot);
+        }
+
+        let need_tags_endpoint = tags_count > 0;
+        let touches_articles = self.k_slug.len()
+            + self.k_aid.len()
+            + self.k_global.len()
+            + self.k_filters[0].pages.len()
+            + self.k_filters[1].pages.len()
+            + self.k_filters[2].pages.len()
+            + self.k_feed_cnt.len()
+            > 0;
+
+        let mut n_phase_a = 0usize;
+        let mut alloc_slot = |active: bool| -> Option<usize> {
+            if active {
+                let s = n_phase_a;
+                n_phase_a += 1;
+                Some(s)
+            } else {
+                None
+            }
+        };
+
+        let st_tags = alloc_slot(need_tags_endpoint);
+        let st_uid = alloc_slot(self.k_uid.len() > 0);
+        let st_uemail = alloc_slot(self.k_uemail.len() > 0);
+        let st_prof = alloc_slot(self.k_prof.len() > 0);
+        let st_slug = alloc_slot(self.k_slug.len() > 0);
+        let st_aid = alloc_slot(self.k_aid.len() > 0);
+        let st_cmts = alloc_slot(self.k_cmts.len() > 0);
+        let st_global = alloc_slot(self.k_global.len() > 0);
+        let st_filters: [Option<usize>; 3] = std::array::from_fn(|i| alloc_slot(self.k_filters[i].pages.len() > 0));
+        let st_feed = alloc_slot(self.k_feed_cnt.len() > 0);
+        let n_phase_a1 = usize::from(st_tags.is_some())
+            + usize::from(st_uid.is_some())
+            + usize::from(st_uemail.is_some())
+            + usize::from(st_prof.is_some());
+        let n_phase_a2 = n_phase_a - n_phase_a1;
+
+        let tx = &mut conn.tx;
+        if n_phase_a1 > 0 {
+            if st_tags.is_some() {
+                tx.bind_and_exec("tags", &[]);
+            }
+            if st_uid.is_some() {
+                tx.bind_and_exec("uid", &[BindParam::I64Slice(&self.k_uid.items)]);
+            }
+            if st_uemail.is_some() {
+                tx.bind_and_exec("uemail", &[BindParam::SmallStrSlice(&self.k_uemail.items)]);
+            }
+            if st_prof.is_some() {
+                self.enc_a.reset(OID_INT8, self.k_prof.items.len());
+                self.enc_b.reset(OID_TEXT, self.k_prof.items.len());
+                for (v, uname) in &self.k_prof.items {
+                    self.enc_a.push_i64(*v);
+                    self.enc_b.push_bytes(uname.as_bytes());
+                }
+                tx.bind_and_exec(
+                    "prof",
+                    &[
+                        BindParam::Raw(self.enc_a.finish()),
+                        BindParam::Raw(self.enc_b.finish()),
+                    ],
+                );
+            }
+            tx.write_sync();
+        }
+
+        let mut global_win_max: i64 = 0;
+        let mut use_global_win = self.k_global.len() > 0;
+        for &(l, o) in &self.k_global.items {
+            let end = l.saturating_add(o);
+            if end > 200 {
+                use_global_win = false;
+                break;
+            }
+            if end > global_win_max {
+                global_win_max = end;
+            }
+        }
+        if n_phase_a2 > 0 {
+            if st_slug.is_some() {
+                tx.bind_and_exec("aslug", &[BindParam::SmallStrSlice(&self.k_slug.items)]);
+            }
+            if st_aid.is_some() {
+                tx.bind_and_exec("aid", &[BindParam::I64Slice(&self.k_aid.items)]);
+            }
+            if st_cmts.is_some() {
+                self.enc_a.reset(OID_INT8, self.k_cmt_viewers.items.len());
+                self.enc_b.reset(OID_INT8, self.k_cmt_viewers.items.len());
+                for &(v, k) in &self.k_cmt_viewers.items {
+                    self.enc_a.push_i64(v);
+                    self.enc_b.push_i64(k);
+                }
+                tx.bind_and_exec(
+                    "cmts",
+                    &[
+                        BindParam::SmallStrSlice(&self.k_cmts.items),
+                        BindParam::Raw(self.enc_a.finish()),
+                        BindParam::Raw(self.enc_b.finish()),
+                    ],
+                );
+            }
+            if st_global.is_some() {
+                if use_global_win {
+                    tx.bind_and_exec("global_win", &[BindParam::I64(global_win_max.max(1))]);
+                } else {
+                    self.enc_b.reset(OID_INT8, self.k_global.items.len());
+                    self.enc_c.reset(OID_INT8, self.k_global.items.len());
+                    for &(l, o) in &self.k_global.items {
+                        self.enc_b.push_i64(l);
+                        self.enc_c.push_i64(o);
+                    }
+                    tx.bind_and_exec(
+                        "global",
+                        &[
+                            BindParam::Raw(self.enc_b.finish()),
+                            BindParam::Raw(self.enc_c.finish()),
+                        ],
+                    );
+                }
+            }
+            for i in 0..3 {
+                if st_filters[i].is_some() {
+                    let fd = &self.k_filters[i];
+                    self.enc_a.reset(OID_INT8, fd.pages.items.len());
+                    self.enc_b.reset(OID_INT8, fd.pages.items.len());
+                    self.enc_c.reset(OID_INT8, fd.pages.items.len());
+                    for &(c_ord, l, o) in &fd.pages.items {
+                        self.enc_a.push_i64(c_ord as i64 + 1);
+                        self.enc_b.push_i64(l);
+                        self.enc_c.push_i64(o);
+                    }
+                    tx.bind_and_exec(
+                        FILTER_STMT_NAMES[i],
+                        &[
+                            BindParam::SmallStrSlice(&fd.counts.items),
+                            BindParam::Raw(self.enc_a.finish()),
+                            BindParam::Raw(self.enc_b.finish()),
+                            BindParam::Raw(self.enc_c.finish()),
+                        ],
+                    );
+                }
+            }
+            if st_feed.is_some() {
+                self.feed_depths.clear();
+                self.feed_depths.resize(self.k_feed_cnt.items.len(), 1);
+                self.enc_a.reset(OID_INT8, self.k_feed_page.items.len());
+                self.enc_b.reset(OID_INT8, self.k_feed_page.items.len());
+                self.enc_c.reset(OID_INT8, self.k_feed_page.items.len());
+                for &(c_ord, l, o) in &self.k_feed_page.items {
+                    let d = l.saturating_add(o).max(1);
+                    if d > self.feed_depths[c_ord as usize] {
+                        self.feed_depths[c_ord as usize] = d;
+                    }
+                    self.enc_a.push_i64(c_ord as i64 + 1);
+                    self.enc_b.push_i64(l);
+                    self.enc_c.push_i64(o);
+                }
+                tx.bind_and_exec(
+                    "feed",
+                    &[
+                        BindParam::I64Slice(&self.k_feed_cnt.items),
+                        BindParam::I64Slice(&self.feed_depths),
+                        BindParam::Raw(self.enc_a.finish()),
+                        BindParam::Raw(self.enc_b.finish()),
+                        BindParam::Raw(self.enc_c.finish()),
+                    ],
+                );
+            }
+            tx.write_sync();
+        }
+        if n_phase_a > 0 {
+            conn.flush()?;
+        }
+        self.pa.clear();
+
+        if n_phase_a1 > 0 {
+            conn.read_pipeline_append(n_phase_a1, &mut self.pa)?;
+            if let Some(failed) = self.pa.results.iter().find(|r| r.error.is_some()) {
+                return Err(PgError::Wire(format!("phase A1 error: {}", failed.error.as_ref().unwrap())));
+            }
+            let mut rendered_tags: Option<ReplyBody> = None;
+            if let Some(s) = st_tags {
+                if touches_articles {
+                    for &span in self.pa.result_rows(s) {
+                        let r = self.pa.row(span);
+                        let tid = self.pa.i64(r[0]);
+                        if tid > 0 {
+                            let idx = tid as usize;
+                            if idx >= self.batch_tags.len() {
+                                self.batch_tags.resize(idx + 32, wire::Cell { offset: 0, len: -1 });
+                            }
+                            self.batch_tags[idx] = r[1];
+                        }
+                    }
+                }
+                if need_tags_endpoint {
+                    let r = &self.pa.results[s];
+                    let (start, end) = (r.row_start as usize, (r.row_start + r.row_count) as usize);
+                    let data = &self.pa.data;
+                    let cols = &self.pa.cols;
+                    self.pa.rows[start..end].sort_unstable_by(|&a, &b| {
+                        let ca = cols[a.start as usize + 1];
+                        let cb = cols[b.start as usize + 1];
+                        let sa = &data[ca.offset as usize..ca.offset as usize + ca.len.max(0) as usize];
+                        let sb = &data[cb.offset as usize..cb.offset as usize + cb.len.max(0) as usize];
+                        sa.cmp(sb)
+                    });
+                    let mut buf = Vec::with_capacity(4096);
+                    buf.extend_from_slice(b"{\"tags\":[");
+                    for (i, &span) in self.pa.result_rows(s).iter().enumerate() {
+                        if i > 0 {
+                            buf.push(b',');
+                        }
+                        codec::write_str(&mut buf, self.pa.bytes(self.pa.row(span)[1]).unwrap_or(b""));
+                    }
+                    buf.extend_from_slice(b"]}");
+                    rendered_tags = Some(if tags_count > 1 {
+                        ReplyBody::Shared(buf.into())
+                    } else {
+                        ReplyBody::Owned(buf)
+                    });
+                }
+            }
+            let pa = &self.pa;
+            map_rows_by_i64_into(pa, st_uid, &self.k_uid, 0, &mut self.rr.uid_rows);
+            map_rows_by_str_into(pa, st_uemail, &self.k_uemail, 2, &mut self.rr.uemail_rows);
+            self.rr.prof_rows.clear();
+            self.rr.prof_rows.resize(self.k_prof.len(), None);
+            if let Some(s) = st_prof {
+                for &span in pa.result_rows(s) {
+                    let r = pa.row(span);
+                    let ord = pa.i64(r[0]);
+                    if ord >= 1 && (ord as usize) <= self.rr.prof_rows.len() {
+                        self.rr.prof_rows[ord as usize - 1] = Some(span);
+                    }
+                }
+            }
+            self.rr.rendered_profiles.clear();
+            self.rr.rendered_profiles.resize(self.k_prof.len(), None);
+            let uid_rows = &self.rr.uid_rows;
+            let uemail_rows = &self.rr.uemail_rows;
+            let prof_rows = &self.rr.prof_rows;
+            let rendered_profiles = &mut self.rr.rendered_profiles;
+            let early_replies = &mut self.rr.early_replies;
+            early_replies.clear();
+
+            if need_tags_endpoint || st_uid.is_some() || st_uemail.is_some() || st_prof.is_some() {
+                for (task, &slot) in tasks.iter_mut().zip(self.plan.iter()) {
+                    match slot {
+                        PlanSlot::Tags => {
+                            let body = if tags_count == 1 {
+                                rendered_tags.take().unwrap()
+                            } else {
+                                rendered_tags.as_ref().unwrap().clone()
+                            };
+                            early_replies.push(OutgoingReply {
+                                addr: task.addr,
+                                status: 200,
+                                body,
+                            });
+                        }
+                        PlanSlot::User(k) => {
+                            let ReadOp::CurrentUser { token, .. } = &task.op else {
+                                unreachable!()
+                            };
+                            match uid_rows.get(k as usize).copied().flatten() {
+                                Some(span) => {
+                                    let r = pa.row(span);
+                                    let mut body = Vec::with_capacity(512);
+                                    write_user_envelope(
+                                        &mut body,
+                                        pa.bytes(r[2]).unwrap_or(b""),
+                                        token.as_bytes(),
+                                        pa.bytes(r[1]).unwrap_or(b""),
+                                        pa.bytes(r[3]),
+                                        pa.bytes(r[4]),
+                                    );
+                                    early_replies.push(OutgoingReply {
+                                        addr: task.addr,
+                                        status: 200,
+                                        body: ReplyBody::Owned(body),
+                                    });
+                                }
+                                None => early_replies.push(reactor::error_reply(task.addr, 401, "unauthorized")),
+                            }
+                        }
+                        PlanSlot::Login(k) => {
+                            let ReadOp::Login { password, .. } = &mut task.op else {
+                                unreachable!()
+                            };
+                            if !reactor::is_addr_alive(task.addr) {
+                                continue;
+                            }
+                            match uemail_rows.get(k as usize).copied().flatten() {
+                                Some(span) => {
+                                    let bcrypt = self.bcrypt.as_ref().expect("login is routed to the fast pool");
+                                    if let Err(reply) = enqueue_login(bcrypt, pa, pa.row(span), password, task.addr) {
+                                        early_replies.push(reply);
+                                    }
+                                }
+                                None => early_replies.push(reactor::error_reply(task.addr, 401, "invalid email or password")),
+                            }
+                        }
+                        PlanSlot::Profile(k) => {
+                            match prof_rows.get(k as usize).copied().flatten() {
+                                Some(span) => {
+                                    if let Some(shared) = &rendered_profiles[k as usize] {
+                                        early_replies.push(OutgoingReply {
+                                            addr: task.addr,
+                                            status: 200,
+                                            body: ReplyBody::Shared(shared.clone()),
+                                        });
+                                    } else {
+                                        let r = pa.row(span);
+                                        let following = pa.bool(r[4]);
+                                        let mut body = Vec::with_capacity(256);
+                                        body.extend_from_slice(b"{\"profile\":");
+                                        write_profile_json(
+                                            &mut body,
+                                            pa.bytes(r[1]).unwrap_or(b""),
+                                            pa.bytes(r[2]),
+                                            pa.bytes(r[3]),
+                                            following,
+                                        );
+                                        body.push(b'}');
+                                        if self.k_prof.count(k) > 1 {
+                                            let arc: Arc<[u8]> = body.into();
+                                            rendered_profiles[k as usize] = Some(arc.clone());
+                                            early_replies.push(OutgoingReply {
+                                                addr: task.addr,
+                                                status: 200,
+                                                body: ReplyBody::Shared(arc),
+                                            });
+                                        } else {
+                                            early_replies.push(OutgoingReply {
+                                                addr: task.addr,
+                                                status: 200,
+                                                body: ReplyBody::Owned(body),
+                                            });
+                                        }
+                                    }
+                                }
+                                None => early_replies.push(reactor::error_reply(task.addr, 404, "profile not found")),
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !early_replies.is_empty() {
+                reactor::complete_batch(early_replies);
+            }
+            err_addrs.clear();
+            for (t, &slot) in tasks.iter().zip(self.plan.iter()) {
+                if !matches!(slot, PlanSlot::Tags | PlanSlot::User(_) | PlanSlot::Login(_) | PlanSlot::Profile(_)) {
+                    err_addrs.push(t.addr);
+                }
+            }
+            if n_phase_a2 == 0 {
+                tasks.clear();
+                return Ok(());
+            }
+        }
+
+        if n_phase_a2 > 0 {
+            conn.read_pipeline_append(n_phase_a2, &mut self.pa)?;
+            if let Some(failed) = self.pa.results[n_phase_a1..].iter().find(|r| r.error.is_some()) {
+                return Err(PgError::Wire(format!("phase A2 error: {}", failed.error.as_ref().unwrap())));
+            }
+        }
+
+        self.distinct_arts.clear();
+        self.distinct_authors.clear();
+        self.art_author_ords.clear();
+        self.art_meta.clear();
+
+        let pa = &self.pa;
+        for g in self.rr.grp_cmts.iter_mut() {
+            g.clear();
+        }
+        if self.rr.grp_cmts.len() < self.k_cmts.len() {
+            self.rr.grp_cmts.resize_with(self.k_cmts.len(), Vec::new);
+        } else {
+            self.rr.grp_cmts.truncate(self.k_cmts.len());
+        }
+        self.rr.cmt_author_spans.clear();
+        self.fav_hits.clear();
+        self.foll_hits.clear();
+        let mut flagged_viewer_bits = [0u64; 8];
+        let mut fav_pair_bits = [0u64; 32];
+        let mut foll_pair_bits = [0u64; 32];
+        if let Some(idx) = st_cmts {
+            let key_count = self.k_cmts.len();
+            for (row_idx, &span) in pa.result_rows(idx).iter().enumerate() {
+                let r = pa.row(span);
+                match pa.i64(r[0]) {
+                    0 => {
+                        let ord = pa.i64(r[1]);
+                        if ord >= 1 && (ord as usize) <= key_count {
+                            self.rr.grp_cmts[ord as usize - 1].push(row_idx);
+                        }
+                    }
+                    1 => {
+                        let uid = pa.i64(r[1]);
+                        let au_ord = self.k_cmt_authors.intern(uid) as usize;
+                        if au_ord >= self.rr.cmt_author_spans.len() {
+                            self.rr.cmt_author_spans.resize(au_ord + 1, None);
+                        }
+                        self.rr.cmt_author_spans[au_ord] = Some(span);
+                    }
+                    2 => {
+                        let (viewer_id, target_id) = (pa.i64(r[1]), pa.i64(r[2]));
+                        set_viewer_bit(&mut flagged_viewer_bits, viewer_id);
+                        let packed = pack_pair(viewer_id, target_id);
+                        set_pair_bit(&mut foll_pair_bits, packed);
+                        self.foll_hits.push(packed);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let grp_cmts = &self.rr.grp_cmts;
+
+        let mut intern_art = |aid: i64, author: i64, span: wire::RowSpan, meta_src: MetaSource| -> ArticleRef {
+            let prev_len = self.distinct_arts.len();
+            let ord = self.distinct_arts.intern(aid);
+            if (ord as usize) == prev_len {
+                let au_ord = self.distinct_authors.intern(author);
+                self.art_author_ords.push(au_ord);
+                self.art_meta.push(meta_src);
+            } else if !matches!(meta_src, MetaSource::None) && matches!(self.art_meta[ord as usize], MetaSource::None) {
+                self.art_meta[ord as usize] = meta_src;
+            }
+            ArticleRef {
+                aid,
+                author,
+                art_ord: ord,
+                row: span,
+            }
+        };
+
+        self.rr.slug_rows.clear();
+        self.rr.slug_rows.resize(self.k_slug.len(), None);
+        if let Some(idx) = st_slug {
+            for &span in pa.result_rows(idx) {
+                let r = pa.row(span);
+                if let Some(raw) = pa.bytes(r[3]) {
+                    if let Some(&ord) = self.k_slug.index.get(raw) {
+                        self.rr.slug_rows[ord as usize] =
+                            Some(intern_art(pa.i64(r[1]), pa.i64(r[2]), span, MetaSource::PhaseA(span)));
+                    }
+                }
+            }
+        }
+        self.rr.aid_rows.clear();
+        self.rr.aid_rows.resize(self.k_aid.len(), None);
+        if let Some(idx) = st_aid {
+            for &span in pa.result_rows(idx) {
+                let r = pa.row(span);
+                let aid = pa.i64(r[1]);
+                if let Some(&ord) = self.k_aid.index.get(&aid) {
+                    self.rr.aid_rows[ord as usize] =
+                        Some(intern_art(aid, pa.i64(r[2]), span, MetaSource::PhaseA(span)));
+                }
+            }
+        }
+        let slug_rows = &self.rr.slug_rows;
+        let aid_rows = &self.rr.aid_rows;
+
+        let raw_pages = &mut self.rr.raw_pages;
+        let mut unpack_list_into = |pipe: &PipelineBuf,
+                                    s: Option<usize>,
+                                    n_cnt: usize,
+                                    n_page: usize,
+                                    has_meta: bool,
+                                    counts: &mut Vec<i64>,
+                                    pages: &mut Vec<ArticlePage>| {
+            counts.clear();
+            counts.resize(n_cnt.max(1), 0);
+            for p in pages.iter_mut() {
+                p.clear();
+            }
+            if pages.len() < n_page {
+                pages.resize_with(n_page, Vec::new);
+            } else {
+                pages.truncate(n_page);
+            }
+            if let Some(idx) = s {
+                for rp in raw_pages.iter_mut() {
+                    rp.clear();
+                }
+                if raw_pages.len() < n_page {
+                    raw_pages.resize_with(n_page, Vec::new);
+                } else {
+                    raw_pages.truncate(n_page);
+                }
+                for &span in pipe.result_rows(idx) {
+                    let r = pipe.row(span);
+                    let ord = pipe.i64(r[0]);
+                    if ord <= 0 {
+                        let c_idx = (-ord) as usize;
+                        let c_idx = if c_idx == 0 { 0 } else { c_idx - 1 };
+                        if c_idx < counts.len() {
+                            counts[c_idx] = pipe.i64(r[1]);
+                        }
+                    } else if (ord as usize) <= n_page {
+                        raw_pages[ord as usize - 1].push((pipe.i64(r[1]), pipe.i64(r[2]), span));
+                    }
+                }
+                for (p_idx, rp) in raw_pages.iter_mut().enumerate() {
+                    if rp.len() > 1 {
+                        rp.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                    }
+                    let dst = &mut pages[p_idx];
+                    dst.reserve(rp.len());
+                    for &(aid, author, span) in rp.iter() {
+                        dst.push(intern_art(
+                            aid,
+                            author,
+                            span,
+                            if has_meta {
+                                MetaSource::PhaseA(span)
+                            } else {
+                                MetaSource::None
+                            },
+                        ));
+                    }
+                }
+            }
+        };
+
+        if use_global_win {
+            unpack_list_into(
+                pa,
+                st_global,
+                1,
+                1,
+                true,
+                &mut self.rr.global_counts,
+                &mut self.rr.global_pages,
+            );
+            let win = &mut self.rr.global_win_buf;
+            win.clear();
+            if let Some(first_p) = self.rr.global_pages.first_mut() {
+                std::mem::swap(win, first_p);
+            }
+            let n_g = self.k_global.items.len();
+            for p in self.rr.global_pages.iter_mut() {
+                p.clear();
+            }
+            if self.rr.global_pages.len() < n_g {
+                self.rr.global_pages.resize_with(n_g, Vec::new);
+            } else {
+                self.rr.global_pages.truncate(n_g);
+            }
+            for (idx, &(lim, off)) in self.k_global.items.iter().enumerate() {
+                let start = (off.max(0) as usize).min(win.len());
+                let end = start.saturating_add(lim.max(0) as usize).min(win.len());
+                self.rr.global_pages[idx].extend_from_slice(&win[start..end]);
+            }
+        } else {
+            unpack_list_into(
+                pa,
+                st_global,
+                1,
+                self.k_global.len(),
+                true,
+                &mut self.rr.global_counts,
+                &mut self.rr.global_pages,
+            );
+        }
+        for i in 0..3 {
+            unpack_list_into(
+                pa,
+                st_filters[i],
+                self.k_filters[i].counts.len(),
+                self.k_filters[i].pages.len(),
+                true,
+                &mut self.rr.filter_counts[i],
+                &mut self.rr.filter_pages[i],
+            );
+        }
+        unpack_list_into(
+            pa,
+            st_feed,
+            self.k_feed_cnt.len(),
+            self.k_feed_page.len(),
+            false,
+            &mut self.rr.feed_counts,
+            &mut self.rr.feed_pages,
+        );
+        let global_pages = &self.rr.global_pages;
+        let filter_pages = &self.rr.filter_pages;
+        let feed_pages = &self.rr.feed_pages;
+
+        self.meta_req_ids.clear();
+        for (k, &meta) in self.art_meta.iter().enumerate() {
+            if matches!(meta, MetaSource::None) {
+                self.meta_req_ids.push(self.distinct_arts.items[k]);
+            }
+        }
+
+        self.fav_pairs.clear();
+        self.foll_pairs.clear();
+
+        for (task, slot) in tasks.iter().zip(self.plan.iter()) {
+            let viewer = task.viewer;
+            if viewer == 0 {
+                continue;
+            }
+            match *slot {
+                PlanSlot::BySlug(k) => {
+                    if let Some(art) = slug_rows[k as usize] {
+                        self.fav_pairs.push(pack_pair(viewer, art.aid));
+                        self.foll_pairs.push(pack_pair(viewer, art.author));
+                    }
+                }
+                PlanSlot::ById(k) => {
+                    if let Some(art) = aid_rows[k as usize] {
+                        self.fav_pairs.push(pack_pair(viewer, art.aid));
+                        self.foll_pairs.push(pack_pair(viewer, art.author));
+                    }
+                }
+                PlanSlot::Global(p) => {
+                    for &art in &global_pages[p as usize] {
+                        self.fav_pairs.push(pack_pair(viewer, art.aid));
+                        self.foll_pairs.push(pack_pair(viewer, art.author));
+                    }
+                }
+                PlanSlot::Filtered(kind, _, p) => {
+                    let rows = &filter_pages[kind][p as usize];
+                    if kind == 1 {
+                        if let Some(&first) = rows.first() {
+                            self.foll_pairs.push(pack_pair(viewer, first.author));
+                        }
+                        for &art in rows {
+                            self.fav_pairs.push(pack_pair(viewer, art.aid));
+                        }
+                    } else {
+                        for &art in rows {
+                            self.fav_pairs.push(pack_pair(viewer, art.aid));
+                            self.foll_pairs.push(pack_pair(viewer, art.author));
+                        }
+                    }
+                }
+                PlanSlot::Feed(_, p) => {
+                    for &art in &feed_pages[p as usize] {
+                        self.fav_pairs.push(pack_pair(viewer, art.aid));
+                    }
+                }
+                PlanSlot::Comments(_)
+                | PlanSlot::Tags
+                | PlanSlot::User(_)
+                | PlanSlot::Login(_)
+                | PlanSlot::Profile(_) => {}
+            }
+        }
+
+        build_flag_runs(
+            &mut self.fav_pairs,
+            &mut self.fav_viewers,
+            &mut self.fav_targets,
+            &mut self.fav_starts,
+            &mut self.fav_ends,
+        );
+        build_flag_runs(
+            &mut self.foll_pairs,
+            &mut self.foll_viewers,
+            &mut self.foll_targets,
+            &mut self.foll_starts,
+            &mut self.foll_ends,
+        );
+
+        let mut n_phase_b = 0usize;
+        let mut alloc_b = |active: bool| -> Option<usize> {
+            if active {
+                let s = n_phase_b;
+                n_phase_b += 1;
+                Some(s)
+            } else {
+                None
+            }
+        };
+        let b_tags = alloc_b(self.distinct_arts.len() > 0 && st_tags.is_none());
+        let b_artmeta = alloc_b(!self.meta_req_ids.is_empty());
+        let b_artx = alloc_b(self.distinct_arts.len() > 0);
+        let b_artau = alloc_b(self.distinct_authors.len() > 0);
+        let b_flags = alloc_b(!self.fav_viewers.is_empty() || !self.foll_viewers.is_empty());
+
+        if n_phase_b > 0 {
+            let tx = &mut conn.tx;
+            if b_tags.is_some() {
+                tx.bind_and_exec("tags", &[]);
+            }
+            if b_artmeta.is_some() {
+                if self.meta_req_ids.len() > 1 {
+                    self.meta_req_ids.sort_unstable();
+                }
+                tx.bind_and_exec("artmeta", &[BindParam::I64Slice(&self.meta_req_ids)]);
+            }
+            if b_artx.is_some() {
+                self.sorted_arts.clear();
+                self.sorted_arts.extend_from_slice(&self.distinct_arts.items);
+                if self.sorted_arts.len() > 1 {
+                    self.sorted_arts.sort_unstable();
+                }
+                tx.bind_and_exec("artx", &[BindParam::I64Slice(&self.sorted_arts)]);
+            }
+            if b_artau.is_some() {
+                self.sorted_authors.clear();
+                self.sorted_authors.extend_from_slice(&self.distinct_authors.items);
+                if self.sorted_authors.len() > 1 {
+                    self.sorted_authors.sort_unstable();
+                }
+                tx.bind_and_exec("artau", &[BindParam::I64Slice(&self.sorted_authors)]);
+            }
+            if b_flags.is_some() {
+                tx.bind_and_exec(
+                    "flags",
+                    &[
+                        BindParam::I64Slice(&self.fav_viewers),
+                        BindParam::I64Slice(&self.fav_targets),
+                        BindParam::I32Slice(&self.fav_starts),
+                        BindParam::I32Slice(&self.fav_ends),
+                        BindParam::I64Slice(&self.foll_viewers),
+                        BindParam::I64Slice(&self.foll_targets),
+                        BindParam::I32Slice(&self.foll_starts),
+                        BindParam::I32Slice(&self.foll_ends),
+                    ],
+                );
+            }
+            tx.write_sync();
+            conn.flush()?;
+        } else {
+            self.pb.clear();
+        }
+
+        self.author_spans.clear();
+        self.author_spans.resize(self.distinct_authors.len(), None);
+        self.cached_arts.clear();
+        self.cached_arts
+            .resize(self.distinct_arts.len(), CachedArticleSlices::default());
+        self.arena.clear();
+
+        self.rr.cmt_slices.clear();
+        self.rr.cmt_spans.clear();
+        self.rr.rendered_cmts.clear();
+        self.rr.rendered_cmts.resize(self.k_cmts.len(), None);
+
+        if n_phase_b > 0 {
+            conn.read_pipeline_into(n_phase_b, &mut self.pb)?;
+            if let Some(failed) = self.pb.results.iter().find(|r| r.error.is_some()) {
+                return Err(PgError::Wire(format!("phase B error: {}", failed.error.as_ref().unwrap())));
+            }
+        }
+
+        let pa = &self.pa;
+        let pb = &self.pb;
+        let arena = &mut self.arena;
+        let mut tag_sort_buf: Vec<&[u8]> = Vec::with_capacity(8);
+
+        if n_phase_b > 0 {
+            if let Some(s) = b_tags {
+                for &span in pb.result_rows(s) {
+                    let r = pb.row(span);
+                    let tid = pb.i64(r[0]);
+                    if tid > 0 {
+                        let idx = tid as usize;
+                        if idx >= self.batch_tags.len() {
+                            self.batch_tags.resize(idx + 32, wire::Cell { offset: 0, len: -1 });
+                        }
+                        self.batch_tags[idx] = r[1];
+                    }
+                }
+            }
+            if let Some(s) = b_artmeta {
+                for &span in pb.result_rows(s) {
+                    let r = pb.row(span);
+                    if let Some(&art_k) = self.distinct_arts.index.get(&pb.i64(r[0])) {
+                        self.art_meta[art_k as usize] = MetaSource::PhaseB(span);
+                    }
+                }
+            }
+            if let Some(s) = b_artau {
+                for &span in pb.result_rows(s) {
+                    let r = pb.row(span);
+                    if let Some(&au_ord) = self.distinct_authors.index.get(&pb.i64(r[0])) {
+                        self.author_spans[au_ord as usize] = Some(span);
+                    }
+                }
+            }
+            if let Some(s) = b_artx {
+                for &span in pb.result_rows(s) {
+                    let r = pb.row(span);
+                    let aid = pb.i64(r[0]);
+                    let Some(&ord) = self.distinct_arts.index.get(&aid) else {
+                        continue;
+                    };
+                    let k = ord as usize;
+                    let au_ord = self.art_author_ords[k] as usize;
+                    let Some(au_span) = self.author_spans.get(au_ord).copied().flatten() else {
+                        continue;
+                    };
+                    let (slug_b, title_b, desc_b, created_at, updated_at) = match self.art_meta[k] {
+                        MetaSource::PhaseA(mspan) => {
+                            let mr = pa.row(mspan);
+                            (
+                                pa.bytes(mr[3]).unwrap_or(b""),
+                                pa.bytes(mr[4]).unwrap_or(b""),
+                                pa.bytes(mr[5]).unwrap_or(b""),
+                                pa.i64(mr[6]),
+                                pa.i64(mr[7]),
+                            )
+                        }
+                        MetaSource::PhaseB(mspan) => {
+                            let mr = pb.row(mspan);
+                            (
+                                pb.bytes(mr[1]).unwrap_or(b""),
+                                pb.bytes(mr[2]).unwrap_or(b""),
+                                pb.bytes(mr[3]).unwrap_or(b""),
+                                pb.i64(mr[4]),
+                                pb.i64(mr[5]),
+                            )
+                        }
+                        MetaSource::None => continue,
+                    };
+                    let au = pb.row(au_span);
+
+                    let head_start = arena.len() as u32;
+                    arena.extend_from_slice(b"{\"slug\":");
+                    codec::write_str(arena, slug_b);
+                    arena.extend_from_slice(b",\"title\":");
+                    codec::write_str(arena, title_b);
+                    arena.extend_from_slice(b",\"description\":");
+                    codec::write_str(arena, desc_b);
+                    let head_end = arena.len() as u32;
+
+                    arena.extend_from_slice(b",\"tagList\":[");
+                    if let Some(raw_arr) = pb.bytes(r[1]) {
+                        let tag_pipe = if b_tags.is_some() { pb } else { pa };
+                        tag_sort_buf.clear();
+                        for elem in wire::iter_binary_array(raw_arr) {
+                            if let Ok(bytes) = elem.try_into() {
+                                let tid = i32::from_be_bytes(bytes) as usize;
+                                if let Some(&cell) = self.batch_tags.get(tid) {
+                                    if let Some(name_bytes) = tag_pipe.bytes(cell) {
+                                        tag_sort_buf.push(name_bytes);
+                                    }
+                                }
+                            }
+                        }
+                        if tag_sort_buf.len() > 1 {
+                            tag_sort_buf.sort_unstable();
+                        }
+                        for (idx, &name_bytes) in tag_sort_buf.iter().enumerate() {
+                            if idx > 0 {
+                                arena.push(b',');
+                            }
+                            codec::write_str(arena, name_bytes);
+                        }
+                    }
+                    arena.extend_from_slice(b"],\"createdAt\":");
+                    codec::write_timestamp(arena, created_at);
+                    arena.extend_from_slice(b",\"updatedAt\":");
+                    codec::write_timestamp(arena, updated_at);
+                    arena.extend_from_slice(b",\"favorited\":");
+                    let mid_end = arena.len() as u32;
+
+                    arena.extend_from_slice(b",\"favoritesCount\":");
+                    codec::write_i64(arena, pb.i64(r[2]));
+                    arena.extend_from_slice(b",\"author\":{\"username\":");
+                    codec::write_str(arena, pb.bytes(au[1]).unwrap_or(b""));
+                    arena.extend_from_slice(b",\"bio\":");
+                    codec::write_nullable_str(arena, pb.bytes(au[2]));
+                    arena.extend_from_slice(b",\"image\":");
+                    codec::write_nullable_str(arena, pb.bytes(au[3]));
+                    arena.extend_from_slice(b",\"following\":");
+                    let tail_end = arena.len() as u32;
+
+                    self.cached_arts[k] = CachedArticleSlices {
+                        ready: true,
+                        head_start,
+                        head_end,
+                        mid_end,
+                        tail_end,
+                    };
+                }
+            }
+            if let Some(s) = b_flags {
+                for &span in pb.result_rows(s) {
+                    let r = pb.row(span);
+                    let (kind, viewer_id, target_id) = (pb.i64(r[0]), pb.i64(r[1]), pb.i64(r[2]));
+                    set_viewer_bit(&mut flagged_viewer_bits, viewer_id);
+                    let packed = pack_pair(viewer_id, target_id);
+                    if kind == 0 {
+                        set_pair_bit(&mut fav_pair_bits, packed);
+                        self.fav_hits.push(packed);
+                    } else {
+                        set_pair_bit(&mut foll_pair_bits, packed);
+                        self.foll_hits.push(packed);
+                    }
+                }
+                if self.fav_hits.len() > 1 {
+                    self.fav_hits.sort_unstable();
+                }
+            }
+        }
+        if self.foll_hits.len() > 1 {
+            self.foll_hits.sort_unstable();
+        }
+
+        if let Some(s) = st_cmts {
+            let cmt_slices = &mut self.rr.cmt_slices;
+            let cmt_spans = &mut self.rr.cmt_spans;
+            let cmt_sort_buf = &mut self.rr.cmt_sort_buf;
+            let cmt_author_spans = &self.rr.cmt_author_spans;
+            let cmt_rows = pa.result_rows(s);
+            for row_indices in grp_cmts {
+                if row_indices.is_empty() {
+                    cmt_spans.push(None);
+                    continue;
+                }
+                cmt_sort_buf.clear();
+                for &i in row_indices {
+                    let span = cmt_rows[i];
+                    let r = pa.row(span);
+                    if r[2].len >= 0 && r[3].len >= 0 {
+                        let author_id = pa.i64(r[3]);
+                        if let Some(&au_ord) = self.k_cmt_authors.index.get(&author_id) {
+                            if let Some(au_span) = cmt_author_spans.get(au_ord as usize).copied().flatten() {
+                                cmt_sort_buf.push((pa.i64(r[4]), pa.i64(r[2]), span, au_span));
+                            }
+                        }
+                    }
+                }
+                cmt_sort_buf.sort_unstable_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+                let slice_start = cmt_slices.len() as u32;
+                for &(_, cid, span, au_span) in cmt_sort_buf.iter() {
+                    let r = pa.row(span);
+                    let au = pa.row(au_span);
+                    let start = arena.len() as u32;
+                    arena.extend_from_slice(b"{\"id\":");
+                    codec::write_i64(arena, cid);
+                    arena.extend_from_slice(b",\"createdAt\":");
+                    codec::write_timestamp(arena, pa.i64(r[4]));
+                    arena.extend_from_slice(b",\"updatedAt\":");
+                    codec::write_timestamp(arena, pa.i64(r[5]));
+                    arena.extend_from_slice(b",\"body\":");
+                    codec::write_str(arena, pa.bytes(r[6]).unwrap_or(b""));
+                    arena.extend_from_slice(b",\"author\":{\"username\":");
+                    codec::write_str(arena, pa.bytes(au[6]).unwrap_or(b""));
+                    arena.extend_from_slice(b",\"bio\":");
+                    codec::write_nullable_str(arena, pa.bytes(au[7]));
+                    arena.extend_from_slice(b",\"image\":");
+                    codec::write_nullable_str(arena, pa.bytes(au[8]));
+                    arena.extend_from_slice(b",\"following\":");
+                    let end = arena.len() as u32;
+                    cmt_slices.push(CachedCommentSlice {
+                        author_id: pa.i64(r[3]),
+                        start,
+                        end,
+                    });
+                }
+                cmt_spans.push(Some((slice_start, cmt_slices.len() as u32)));
+            }
+        }
+
+        let render_ctx = RenderCtx {
+            cached_arts: &self.cached_arts,
+            arena,
+            fav_hits: &self.fav_hits,
+            foll_hits: &self.foll_hits,
+            flagged_viewer_bits,
+            fav_pair_bits,
+            foll_pair_bits,
+        };
+
+        self.rr.rendered_slugs.clear();
+        self.rr.rendered_slugs.resize(self.k_slug.len(), None);
+        self.rr.rendered_global.clear();
+        self.rr.rendered_global.resize(self.rr.global_pages.len(), None);
+        for i in 0..3 {
+            self.rr.rendered_filters[i].clear();
+            self.rr.rendered_filters[i].resize(self.rr.filter_pages[i].len(), None);
+        }
+        let slug_rows = &self.rr.slug_rows;
+        let aid_rows = &self.rr.aid_rows;
+        let cmt_slices = &self.rr.cmt_slices;
+        let cmt_spans = &self.rr.cmt_spans;
+        let rendered_cmts = &mut self.rr.rendered_cmts;
+        let rendered_slugs = &mut self.rr.rendered_slugs;
+        let rendered_global = &mut self.rr.rendered_global;
+        let rendered_filters = &mut self.rr.rendered_filters;
+        let global_counts = &self.rr.global_counts;
+        let global_pages = &self.rr.global_pages;
+        let filter_counts = &self.rr.filter_counts;
+        let filter_pages = &self.rr.filter_pages;
+        let feed_counts = &self.rr.feed_counts;
+        let feed_pages = &self.rr.feed_pages;
+        let replies = &mut self.rr.replies;
+        replies.clear();
+
+        for (task, &slot) in tasks.drain(..).zip(self.plan.iter()) {
+            let viewer = task.viewer;
+            let addr = task.addr;
+            match slot {
+                PlanSlot::Tags | PlanSlot::User(_) | PlanSlot::Login(_) | PlanSlot::Profile(_) => {}
+                PlanSlot::BySlug(k) => {
+                    let Some(art) = slug_rows[k as usize] else {
+                        replies.push(reactor::error_reply(addr, 404, "article not found"));
+                        continue;
+                    };
+                    let shareable = self.k_slug.count(k) > 1 && render_ctx.is_article_unflagged(art, viewer);
+                    if shareable {
+                        if let Some(shared) = &rendered_slugs[k as usize] {
+                            replies.push(OutgoingReply {
+                                addr,
+                                status: 200,
+                                body: shared.clone(),
+                            });
+                            continue;
+                        }
+                    }
+                    let mut body = Vec::with_capacity(2048);
+                    body.extend_from_slice(b"{\"article\":");
+                    if render_ctx.write_article(
+                        &mut body,
+                        pa,
+                        art,
+                        true,
+                        if shareable { 0 } else { viewer },
+                        false,
+                    ) {
+                        body.push(b'}');
+                        let reply_body = if shareable {
+                            let rb = ReplyBody::Shared(body.into());
+                            rendered_slugs[k as usize] = Some(rb.clone());
+                            rb
+                        } else {
+                            ReplyBody::Owned(body)
+                        };
+                        replies.push(OutgoingReply {
+                            addr,
+                            status: 200,
+                            body: reply_body,
+                        });
+                    } else {
+                        replies.push(reactor::error_reply(addr, 404, "article not found"));
+                    }
+                }
+                PlanSlot::ById(k) => {
+                    let Some(art) = aid_rows[k as usize] else {
+                        replies.push(reactor::error_reply(addr, 404, "article not found"));
+                        continue;
+                    };
+                    let mut body = Vec::with_capacity(2048);
+                    body.extend_from_slice(b"{\"article\":");
+                    if render_ctx.write_article(&mut body, pa, art, true, viewer, false) {
+                        body.push(b'}');
+                        replies.push(OutgoingReply {
+                            addr,
+                            status: 200,
+                            body: ReplyBody::Owned(body),
+                        });
+                    } else {
+                        replies.push(reactor::error_reply(addr, 404, "article not found"));
+                    }
+                }
+                PlanSlot::Comments(k) => {
+                    let Some((s_start, s_end)) = cmt_spans[k as usize] else {
+                        replies.push(reactor::error_reply(addr, 404, "article not found"));
+                        continue;
+                    };
+                    let list = &cmt_slices[s_start as usize..s_end as usize];
+                    let unflagged = !render_ctx.viewer_has_any_flag(viewer)
+                        || list.iter().all(|c| !render_ctx.is_following(viewer, c.author_id));
+                    let shareable = self.k_cmts.count(k) > 1 && unflagged;
+                    if shareable {
+                        if let Some(shared) = &rendered_cmts[k as usize] {
+                            replies.push(OutgoingReply {
+                                addr,
+                                status: 200,
+                                body: shared.clone(),
+                            });
+                            continue;
+                        }
+                    }
+                    let mut body = Vec::with_capacity(64 + 320 * list.len());
+                    body.extend_from_slice(b"{\"comments\":[");
+                    for (idx, c) in list.iter().enumerate() {
+                        if idx > 0 {
+                            body.push(b',');
+                        }
+                        body.extend_from_slice(&render_ctx.arena[c.start as usize..c.end as usize]);
+                        let foll = !unflagged && render_ctx.is_following(viewer, c.author_id);
+                        body.extend_from_slice(if foll { b"true}}" } else { b"false}}" });
+                    }
+                    body.extend_from_slice(b"]}");
+                    let reply_body = if shareable {
+                        let rb = ReplyBody::Shared(body.into());
+                        rendered_cmts[k as usize] = Some(rb.clone());
+                        rb
+                    } else {
+                        ReplyBody::Owned(body)
+                    };
+                    replies.push(OutgoingReply {
+                        addr,
+                        status: 200,
+                        body: reply_body,
+                    });
+                }
+                PlanSlot::Global(_) | PlanSlot::Filtered(..) | PlanSlot::Feed(..) => {
+                    let (rows, total_count, is_feed, slot_req_cnt): (&ArticlePage, i64, bool, u32) = match slot {
+                        PlanSlot::Global(p) => (
+                            &global_pages[p as usize],
+                            global_counts[0],
+                            false,
+                            self.k_global.count(p),
+                        ),
+                        PlanSlot::Filtered(kind, c, p) => (
+                            &filter_pages[kind][p as usize],
+                            filter_counts[kind][c as usize],
+                            false,
+                            self.k_filters[kind].pages.count(p),
+                        ),
+                        PlanSlot::Feed(c, p) => (&feed_pages[p as usize], feed_counts[c as usize], true, 1),
+                        _ => unreachable!(),
+                    };
+                    let unflagged = !is_feed
+                        && (!render_ctx.viewer_has_any_flag(viewer)
+                            || (slot_req_cnt > 1
+                                && rows
+                                    .iter()
+                                    .all(|&art| render_ctx.is_article_unflagged(art, viewer))));
+                    let shareable = slot_req_cnt > 1 && unflagged;
+                    if shareable {
+                        let cached = match slot {
+                            PlanSlot::Global(p) => &rendered_global[p as usize],
+                            PlanSlot::Filtered(kind, _, p) => &rendered_filters[kind][p as usize],
+                            _ => &None,
+                        };
+                        if let Some(shared) = cached {
+                            replies.push(OutgoingReply {
+                                addr,
+                                status: 200,
+                                body: shared.clone(),
+                            });
+                            continue;
+                        }
+                    }
+                    let mut body = Vec::with_capacity(512 + 700 * rows.len());
+                    body.extend_from_slice(b"{\"articles\":[");
+                    let mut first = true;
+                    let eff_viewer = if unflagged { 0 } else { viewer };
+                    for (idx, &art) in rows.iter().enumerate() {
+                        #[cfg(target_arch = "x86_64")]
+                        if let Some(next_art) = rows.get(idx + 2) {
+                            if let Some(next_slices) = render_ctx.cached_arts.get(next_art.art_ord as usize) {
+                                if next_slices.ready && (next_slices.head_start as usize) < render_ctx.arena.len() {
+                                    unsafe {
+                                        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+                                        let ptr = render_ctx
+                                            .arena
+                                            .as_ptr()
+                                            .add(next_slices.head_start as usize)
+                                            as *const i8;
+                                        _mm_prefetch(ptr, _MM_HINT_T0);
+                                    }
+                                }
+                            }
+                        }
+                        let mark = body.len();
+                        if !first {
+                            body.push(b',');
+                        }
+                        if render_ctx.write_article(&mut body, pa, art, false, eff_viewer, is_feed) {
+                            first = false;
+                        } else {
+                            body.truncate(mark);
+                        }
+                    }
+                    body.extend_from_slice(b"],\"articlesCount\":");
+                    codec::write_i64(&mut body, total_count);
+                    body.push(b'}');
+                    let reply_body = if shareable {
+                        let rb = ReplyBody::Shared(body.into());
+                        match slot {
+                            PlanSlot::Global(p) => rendered_global[p as usize] = Some(rb.clone()),
+                            PlanSlot::Filtered(kind, _, p) => rendered_filters[kind][p as usize] = Some(rb.clone()),
+                            _ => {}
+                        }
+                        rb
+                    } else {
+                        ReplyBody::Owned(body)
+                    };
+                    replies.push(OutgoingReply {
+                        addr,
+                        status: 200,
+                        body: reply_body,
+                    });
+                }
+            }
+        }
+
+        if !replies.is_empty() {
+            reactor::complete_batch(replies);
+        }
+        Ok(())
+    }
+}
+
+struct RenderCtx<'a> {
+    cached_arts: &'a [CachedArticleSlices],
+    arena: &'a [u8],
+    fav_hits: &'a [u64],
+    foll_hits: &'a [u64],
+    flagged_viewer_bits: [u64; 8],
+    fav_pair_bits: [u64; 32],
+    foll_pair_bits: [u64; 32],
+}
+
+#[inline(always)]
+fn viewer_bit_pos(viewer: i64) -> (usize, u64) {
+    let h = (viewer as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55;
+    ((h >> 6) as usize, 1u64 << (h & 63))
+}
+
+#[inline(always)]
+fn set_viewer_bit(bits: &mut [u64; 8], viewer: i64) {
+    let (w, m) = viewer_bit_pos(viewer);
+    bits[w] |= m;
+}
+
+#[inline(always)]
+fn pair_bit_pos(packed: u64) -> (usize, u64) {
+    let h = packed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 53;
+    ((h >> 6) as usize, 1u64 << (h & 63))
+}
+
+#[inline(always)]
+fn set_pair_bit(bits: &mut [u64; 32], packed: u64) {
+    let (w, m) = pair_bit_pos(packed);
+    bits[w] |= m;
+}
+
+#[inline(always)]
+fn test_pair_bit(bits: &[u64; 32], packed: u64) -> bool {
+    let (w, m) = pair_bit_pos(packed);
+    (bits[w] & m) != 0
+}
+
+impl RenderCtx<'_> {
+    #[inline(always)]
+    fn viewer_has_any_flag(&self, viewer: i64) -> bool {
+        if viewer == 0 {
+            return false;
+        }
+        let (w, m) = viewer_bit_pos(viewer);
+        (self.flagged_viewer_bits[w] & m) != 0
+    }
+
+    #[inline(always)]
+    fn is_following(&self, viewer: i64, author: i64) -> bool {
+        let packed = pack_pair(viewer, author);
+        test_pair_bit(&self.foll_pair_bits, packed) && self.foll_hits.binary_search(&packed).is_ok()
+    }
+
+    #[inline(always)]
+    fn is_favorited(&self, viewer: i64, article: i64) -> bool {
+        let packed = pack_pair(viewer, article);
+        test_pair_bit(&self.fav_pair_bits, packed) && self.fav_hits.binary_search(&packed).is_ok()
+    }
+
+    #[inline(always)]
+    fn is_article_unflagged(&self, art: ArticleRef, viewer: i64) -> bool {
+        !self.viewer_has_any_flag(viewer)
+            || (!self.is_favorited(viewer, art.aid) && !self.is_following(viewer, art.author))
+    }
+
+    #[inline]
+    fn write_article(
+        &self,
+        dst: &mut Vec<u8>,
+        pa: &PipelineBuf,
+        art: ArticleRef,
+        include_body: bool,
+        viewer: i64,
+        known_following: bool,
+    ) -> bool {
+        let Some(slices) = self.cached_arts.get(art.art_ord as usize) else {
+            return false;
+        };
+        if !slices.ready {
+            return false;
+        };
+        let fav = viewer != 0 && self.is_favorited(viewer, art.aid);
+        let foll = known_following || (viewer != 0 && self.is_following(viewer, art.author));
+        if !include_body {
+            dst.extend_from_slice(&self.arena[slices.head_start as usize..slices.mid_end as usize]);
+            dst.extend_from_slice(if fav { b"true" } else { b"false" });
+            dst.extend_from_slice(&self.arena[slices.mid_end as usize..slices.tail_end as usize]);
+            dst.extend_from_slice(if foll { b"true}}" } else { b"false}}" });
+        } else {
+            let ar = pa.row(art.row);
+            dst.extend_from_slice(&self.arena[slices.head_start as usize..slices.head_end as usize]);
+            dst.extend_from_slice(b",\"body\":");
+            codec::write_str(dst, pa.bytes(ar[8]).unwrap_or(b""));
+            dst.extend_from_slice(&self.arena[slices.head_end as usize..slices.mid_end as usize]);
+            dst.extend_from_slice(if fav { b"true" } else { b"false" });
+            dst.extend_from_slice(&self.arena[slices.mid_end as usize..slices.tail_end as usize]);
+            dst.extend_from_slice(if foll { b"true}}" } else { b"false}}" });
+        }
+        true
+    }
+}
+
+struct WriteWorker {
+    conn: Option<PgConn>,
+    cfg: &'static RuntimeConfig,
+    pipe: PipelineBuf,
+}
+
+enum WriteOutcome {
+    Reply(OutgoingReply),
+    Readback(ReadTask),
+}
+
+fn slugify_ascii(title: &str) -> String {
+    let mut out = Vec::with_capacity(title.len());
+    let mut pending_dash = false;
+    for &b in title.as_bytes() {
+        match b {
+            b'A'..=b'Z' => {
+                if pending_dash && !out.is_empty() {
+                    out.push(b'-');
+                }
+                pending_dash = false;
+                out.push(b + 32);
+            }
+            b'a'..=b'z' | b'0'..=b'9' => {
+                if pending_dash && !out.is_empty() {
+                    out.push(b'-');
+                }
+                pending_dash = false;
+                out.push(b);
+            }
+            _ => {
+                pending_dash = true;
+            }
+        }
+    }
+    // out only contains ASCII lowercase letters, digits, and '-'.
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
+fn opt_str_param(opt: &Option<String>) -> BindParam<'_> {
+    match opt {
+        Some(s) => BindParam::Text(s.as_bytes()),
+        None => BindParam::Null,
+    }
+}
+
+fn opt_small_param(opt: &Option<SmallStr>) -> BindParam<'_> {
+    match opt {
+        Some(s) => BindParam::Text(s.as_bytes()),
+        None => BindParam::Null,
+    }
+}
+
+fn bind_single_write(tx: &mut wire::TxBuf, task: &WriteTask) {
+    let v = task.viewer;
+    match &task.op {
+        WriteOp::Register { username, email, hash } => tx.bind_and_exec(
+            "register",
+            &[
+                BindParam::Text(username.as_bytes()),
+                BindParam::Text(email.as_bytes()),
+                BindParam::Text(hash.as_bytes()),
+            ],
+        ),
+        WriteOp::UpdateUser {
+            email,
+            username,
+            hash,
+            bio,
+            image,
+            ..
+        } => tx.bind_and_exec(
+            "upduser",
+            &[
+                BindParam::I64(v),
+                opt_small_param(email),
+                opt_small_param(username),
+                opt_str_param(hash),
+                opt_str_param(bio),
+                opt_str_param(image),
+            ],
+        ),
+        WriteOp::Follow { username, on } => tx.bind_and_exec(
+            if *on { "follow" } else { "unfollow" },
+            &[BindParam::I64(v), BindParam::Text(username.as_bytes())],
+        ),
+        WriteOp::Favorite { slug, on } => tx.bind_and_exec(
+            if *on { "fav" } else { "unfav" },
+            &[BindParam::I64(v), BindParam::Text(slug.as_bytes())],
+        ),
+        WriteOp::CreateArticle {
+            title,
+            description,
+            body,
+            tags,
+        } => {
+            let slug_prefix = slugify_ascii(title);
+            tx.bind_and_exec(
+                "newart",
+                &[
+                    BindParam::I64(v),
+                    BindParam::Text(title.as_bytes()),
+                    BindParam::Text(description.as_bytes()),
+                    BindParam::Text(body.as_bytes()),
+                    BindParam::Text(slug_prefix.as_bytes()),
+                    BindParam::TextSlice(tags),
+                ],
+            );
+        }
+        WriteOp::UpdateArticle {
+            slug,
+            title,
+            description,
+            body,
+        } => {
+            let slug_prefix = title.as_deref().map(slugify_ascii);
+            tx.bind_and_exec(
+                "updart",
+                &[
+                    BindParam::Text(slug.as_bytes()),
+                    opt_str_param(title),
+                    opt_str_param(description),
+                    opt_str_param(body),
+                    BindParam::I64(v),
+                    opt_str_param(&slug_prefix),
+                ],
+            )
+        }
+        WriteOp::DeleteArticle { slug } => {
+            tx.bind_and_exec("delart", &[BindParam::Text(slug.as_bytes()), BindParam::I64(v)])
+        }
+        WriteOp::CreateComment { slug, body } => tx.bind_and_exec(
+            "newcmt",
+            &[
+                BindParam::Text(slug.as_bytes()),
+                BindParam::I64(v),
+                BindParam::Text(body.as_bytes()),
+            ],
+        ),
+        WriteOp::DeleteComment { slug, id } => tx.bind_and_exec(
+            "delcmt",
+            &[
+                BindParam::I64(*id),
+                BindParam::Text(slug.as_bytes()),
+                BindParam::I64(v),
+            ],
+        ),
+    }
+}
+
+impl WriteWorker {
+    fn new(cfg: &'static RuntimeConfig) -> Self {
+        WriteWorker {
+            conn: None,
+            cfg,
+            pipe: PipelineBuf::with_capacity(),
+        }
+    }
+
+    fn ensure_conn<'a>(conn_slot: &'a mut Option<PgConn>, cfg: &RuntimeConfig) -> PgResult<&'a mut PgConn> {
+        if conn_slot.is_none() {
+            let mut c = PgConn::connect(&cfg.db)?;
+            // Readbacks use this same session after the mutation commits.
+            let mut defs = queries::write_catalog();
+            defs.extend(queries::read_catalog());
+            prepare_catalog(&mut c, &defs)?;
+            *conn_slot = Some(c);
+        }
+        Ok(conn_slot.as_mut().unwrap())
+    }
+
+    fn commit_batch(&mut self, tasks: &mut Vec<WriteTask>, outcomes: &mut Vec<WriteOutcome>) {
+        if tasks.len() > 1 {
+            match self.exec_group(tasks) {
+                Ok(true) => {
+                    for (i, task) in tasks.drain(..).enumerate() {
+                        outcomes.push(finalize_write_task(task, &self.pipe, i, self.cfg));
+                    }
+                    return;
+                }
+                // A server-side statement or commit error rolls back the whole
+                // implicit transaction at Sync. Recover each result independently.
+                Ok(false) => {}
+                Err(err) => {
+                    // This includes I/O errors with an unknown commit outcome.
+                    // Never replay mutations unless PostgreSQL confirmed rollback.
+                    eprintln!("write group error: {err}");
+                    self.conn = None;
+                    outcomes.extend(tasks.drain(..).map(|task| {
+                        WriteOutcome::Reply(reactor::error_reply(task.addr, 500, "internal server error"))
+                    }));
+                    return;
+                }
+            }
+        }
+        for task in tasks.drain(..) {
+            let addr = task.addr;
+            outcomes.push(match self.exec_individual(task) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    eprintln!("write error: {err}");
+                    self.conn = None;
+                    WriteOutcome::Reply(reactor::error_reply(addr, 500, "internal server error"))
+                }
+            });
+        }
+    }
+
+    fn exec_group(&mut self, tasks: &[WriteTask]) -> PgResult<bool> {
+        let conn = Self::ensure_conn(&mut self.conn, self.cfg)?;
+        for task in tasks {
+            bind_single_write(&mut conn.tx, task);
+        }
+        conn.tx.write_sync();
+        conn.flush()?;
+        conn.read_pipeline_into(tasks.len(), &mut self.pipe)?;
+        if self.pipe.results.iter().any(|result| result.error.is_some()) {
+            return Ok(false);
+        }
+        if self.pipe.results.len() != tasks.len() {
+            return Err(PgError::Wire("unexpected write group result count".into()));
+        }
+        Ok(true)
+    }
+
+    fn exec_individual(&mut self, task: WriteTask) -> PgResult<WriteOutcome> {
+        let conn = Self::ensure_conn(&mut self.conn, self.cfg)?;
+        bind_single_write(&mut conn.tx, &task);
+        conn.tx.write_sync();
+        conn.flush()?;
+        conn.read_pipeline_into(1, &mut self.pipe)?;
+        if let Some(err) = self.pipe.results.iter().find_map(|r| r.error.as_ref()) {
+            let addr = task.addr;
+            return Ok(WriteOutcome::Reply(if err.code == "23505" {
+                reactor::error_reply(addr, 422, "duplicate username or email")
+            } else {
+                eprintln!("write statement error: {err}");
+                reactor::error_reply(addr, 500, "internal server error")
+            }));
+        }
+        Ok(finalize_write_task(task, &self.pipe, 0, self.cfg))
+    }
+}
+
+fn finalize_write_task(task: WriteTask, pipe: &PipelineBuf, result: usize, cfg: &RuntimeConfig) -> WriteOutcome {
+    use WriteOutcome::{Readback, Reply};
+
+    let addr = task.addr;
+    let viewer = task.viewer;
+    let first_row = pipe.result_rows(result).first().map(|&span| pipe.row(span));
+    match task.op {
+        WriteOp::Register { .. } => match first_row {
+            Some(r) => {
+                let tok = cfg.signer.issue(pipe.i64(r[0]));
+                let mut body = Vec::with_capacity(512);
+                write_user_envelope(
+                    &mut body,
+                    pipe.bytes(r[2]).unwrap_or(b""),
+                    tok.as_bytes(),
+                    pipe.bytes(r[1]).unwrap_or(b""),
+                    pipe.bytes(r[3]),
+                    pipe.bytes(r[4]),
+                );
+                Reply(OutgoingReply {
+                    addr,
+                    status: 201,
+                    body: ReplyBody::Owned(body),
+                })
+            }
+            None => Reply(reactor::error_reply(addr, 422, "duplicate username or email")),
+        },
+        WriteOp::UpdateUser { token, .. } => match first_row {
+            Some(r) => {
+                let mut body = Vec::with_capacity(512);
+                write_user_envelope(
+                    &mut body,
+                    pipe.bytes(r[2]).unwrap_or(b""),
+                    token.as_bytes(),
+                    pipe.bytes(r[1]).unwrap_or(b""),
+                    pipe.bytes(r[3]),
+                    pipe.bytes(r[4]),
+                );
+                Reply(OutgoingReply {
+                    addr,
+                    status: 200,
+                    body: ReplyBody::Owned(body),
+                })
+            }
+            None => Reply(reactor::error_reply(addr, 401, "unauthorized")),
+        },
+        WriteOp::Follow { on, .. } => match first_row {
+            Some(r) => {
+                let mut body = Vec::with_capacity(256);
+                body.extend_from_slice(b"{\"profile\":");
+                write_profile_json(
+                    &mut body,
+                    pipe.bytes(r[0]).unwrap_or(b""),
+                    pipe.bytes(r[1]),
+                    pipe.bytes(r[2]),
+                    on,
+                );
+                body.push(b'}');
+                Reply(OutgoingReply {
+                    addr,
+                    status: 200,
+                    body: ReplyBody::Owned(body),
+                })
+            }
+            None => Reply(reactor::error_reply(addr, 404, "profile not found")),
+        },
+        WriteOp::Favorite { .. } => match first_row {
+            Some(r) => Readback(ReadTask {
+                op: ReadOp::ArticleById { id: pipe.i64(r[0]) },
+                viewer,
+                addr,
+            }),
+            None => Reply(reactor::error_reply(addr, 404, "article not found")),
+        },
+        WriteOp::CreateArticle { .. } => match first_row {
+            Some(r) => {
+                let mut local_tags: Vec<&[u8]> = Vec::new();
+                if let Some(raw_arr) = pipe.bytes(r[4]) {
+                    for elem in wire::iter_binary_array(raw_arr) {
+                        local_tags.push(elem);
+                    }
+                }
+                let mut body = Vec::with_capacity(2048);
+                write_full_article_envelope(
+                    &mut body,
+                    pipe.bytes(r[0]).unwrap_or(b""),
+                    pipe.bytes(r[1]).unwrap_or(b""),
+                    pipe.bytes(r[2]).unwrap_or(b""),
+                    pipe.bytes(r[3]).unwrap_or(b""),
+                    &local_tags,
+                    pipe.i64(r[5]),
+                    pipe.i64(r[6]),
+                    pipe.bool(r[7]),
+                    pipe.i64(r[8]),
+                    pipe.bytes(r[9]).unwrap_or(b""),
+                    pipe.bytes(r[10]),
+                    pipe.bytes(r[11]),
+                    pipe.bool(r[12]),
+                );
+                Reply(OutgoingReply {
+                    addr,
+                    status: 201,
+                    body: ReplyBody::Owned(body),
+                })
+            }
+            None => Reply(reactor::error_reply(addr, 500, "internal server error")),
+        },
+        WriteOp::UpdateArticle { .. } => match first_row {
+            Some(r) if pipe.i64(r[1]) != viewer => Reply(reactor::error_reply(addr, 403, "forbidden")),
+            Some(r) => Readback(ReadTask {
+                op: ReadOp::ArticleById { id: pipe.i64(r[0]) },
+                viewer,
+                addr,
+            }),
+            None => Reply(reactor::error_reply(addr, 404, "article not found")),
+        },
+        WriteOp::DeleteArticle { .. } => match first_row {
+            Some(r) if pipe.i64(r[0]) != viewer => Reply(reactor::error_reply(addr, 403, "forbidden")),
+            Some(_) => Reply(OutgoingReply {
+                addr,
+                status: 204,
+                body: ReplyBody::Empty,
+            }),
+            None => Reply(reactor::error_reply(addr, 404, "article not found")),
+        },
+        WriteOp::CreateComment { .. } => match first_row {
+            Some(r) => {
+                let mut body = Vec::with_capacity(512);
+                body.extend_from_slice(b"{\"comment\":{\"id\":");
+                codec::write_i64(&mut body, pipe.i64(r[0]));
+                body.extend_from_slice(b",\"createdAt\":");
+                codec::write_timestamp(&mut body, pipe.i64(r[2]));
+                body.extend_from_slice(b",\"updatedAt\":");
+                codec::write_timestamp(&mut body, pipe.i64(r[3]));
+                body.extend_from_slice(b",\"body\":");
+                codec::write_str(&mut body, pipe.bytes(r[1]).unwrap_or(b""));
+                body.extend_from_slice(b",\"author\":");
+                write_profile_json(
+                    &mut body,
+                    pipe.bytes(r[4]).unwrap_or(b""),
+                    pipe.bytes(r[5]),
+                    pipe.bytes(r[6]),
+                    false,
+                );
+                body.extend_from_slice(b"}}");
+                Reply(OutgoingReply {
+                    addr,
+                    status: 201,
+                    body: ReplyBody::Owned(body),
+                })
+            }
+            None => Reply(reactor::error_reply(addr, 404, "article not found")),
+        },
+        WriteOp::DeleteComment { .. } => match first_row {
+            Some(r) if pipe.i64(r[0]) != viewer => Reply(reactor::error_reply(addr, 403, "forbidden")),
+            Some(_) => Reply(OutgoingReply {
+                addr,
+                status: 204,
+                body: ReplyBody::Empty,
+            }),
+            None => Reply(reactor::error_reply(addr, 404, "comment not found")),
+        },
+    }
+}
